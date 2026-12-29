@@ -36,13 +36,82 @@ Unsloth starts AIMD in place of its own `llama-server`. AIMD looks at the model,
 
 Every run is in [`bench/`](bench). Your numbers will differ.
 
-## Install
+## Before you install: the graphics memory limit
 
-You need Linux, Python 3, and Unsloth with its llama.cpp downloaded. The engines also need `git`, `cmake`, `ninja`, `make`, a C and C++ compiler, `glslc`, the Vulkan and SPIR-V headers, and Ruby 3.4 (the only version tested) with its development headers and `gem`. On Arch:
+A laptop chip like the Radeon 880M uses your normal RAM, but Linux only lets it have about half. **On a 32 GB laptop that is too little for Qwen4:** it may fail to load, or run on slower llama.cpp.
+
+**1. Check your limit:**
 
 ```sh
-sudo pacman -S --needed git cmake ninja base-devel shaderc vulkan-headers spirv-headers vulkan-radeon ruby rubygems
+awk '{printf "%.1f GiB\n", $1/2^30}' /sys/class/drm/card*/device/mem_info_gtt_total
 ```
+
+**2. See what you need:**
+
+| Your RAM | Usual limit | What fits | What to do |
+|---|---|---|---|
+| 16 GB | about 7 GiB | None of the three models below (estimate) | Leave it. Use smaller models |
+| 32 GB | about 15 GiB | Qwen4 and Muse with a limit of 22 GiB (estimate). NemoChonk only with 26 GiB and all other apps closed (tested) | Raise it |
+| 64 GB | about 31 GiB | All three, one at a time (estimate) | Leave it |
+
+Only 32 GB with a limit of 26 GiB was tested. The limit takes nothing by itself, but a model that uses it all leaves less for your other apps. So don't set more than you need, and always leave at least 4 GiB.
+
+**3. Raise it.** This needs `sudo` and a restart. The first command works out your size, your RAM minus 8 GiB, and writes it to one new file:
+
+```sh
+awk '/MemTotal/ {print "options ttm pages_limit=" (int($2/1048576)-8)*262144}' /proc/meminfo | sudo tee /etc/modprobe.d/aimd-gpu-memory.conf
+```
+
+Then run the line for your system, and restart:
+
+| System | Command |
+|---|---|
+| Arch | `sudo mkinitcpio -P` |
+| CachyOS with Limine | `sudo limine-mkinitcpio` |
+| Ubuntu, Debian (untested) | `sudo update-initramfs -u -k all` |
+| Fedora (untested) | `sudo dracut --force --regenerate-all` |
+
+If you want NemoChonk on 32 GB, use `options ttm pages_limit=6815744` in that file instead, which is 26 GiB. `aimd doctor` checks the limit and shows the exact commands for your computer.
+
+**To undo it:** `sudo rm /etc/modprobe.d/aimd-gpu-memory.conf`, run the same line for your system again, and restart.
+
+## Install
+
+You need Linux, Python 3, Unsloth with its llama.cpp downloaded, and the programs that build the engines:
+
+| System | Command |
+|---|---|
+| Arch | `sudo pacman -S --needed git cmake ninja base-devel shaderc vulkan-headers spirv-headers vulkan-radeon ruby rubygems` |
+| Ubuntu, Debian (untested) | `sudo apt install git cmake ninja-build build-essential glslc libvulkan-dev spirv-headers mesa-vulkan-drivers` |
+| Fedora (untested) | `sudo dnf install git cmake ninja-build gcc gcc-c++ make glslc vulkan-headers vulkan-loader-devel spirv-headers-devel mesa-vulkan-drivers` |
+| Others (untested) | `git`, `cmake`, `ninja`, `make`, a C and C++ compiler, `glslc`, and the Vulkan and SPIR-V headers |
+
+<details>
+<summary><b>Ruby 3.4, if you don't use Arch</b></summary>
+
+The engines for Qwen4 and NemoChonk need Ruby 3.4 or later. Ubuntu and Debian come with 3.3, which is too old. Fedora 44 comes with 4.0: the Qwen4 engine builds and passes its tests with that, but no model was run on it, and NemoChonk's engine was not tried. This builds 3.4 in your home folder in a few minutes, and AIMD finds it there. Your system's Ruby stays as it is.
+
+First what Ruby needs, on Ubuntu or Debian (untested):
+
+```sh
+sudo apt install git build-essential autoconf patch rustc libssl-dev libyaml-dev zlib1g-dev libffi-dev libgmp-dev libreadline-dev
+```
+
+Or on Fedora (untested):
+
+```sh
+sudo dnf install git autoconf gcc rust patch make bzip2 openssl-devel libyaml-devel libffi-devel readline-devel zlib-devel perl-FindBin
+```
+
+Then, on any system (tested on Arch only):
+
+```sh
+git clone https://github.com/rbenv/ruby-build ~/.cache/ruby-build
+~/.cache/ruby-build/bin/ruby-build 3.4.13 ~/.local/ruby-3.4
+```
+
+To remove it, delete `~/.local/ruby-3.4` and `~/.cache/ruby-build`.
+</details>
 
 Then, without `sudo`:
 
@@ -52,14 +121,16 @@ cd aimd
 ./install
 ```
 
-It asks where to install, where your models are, and which engines to build: `qwen4`, `nemochonk`, `muse` or `all`. Each downloads about 50 MB and takes a few minutes. It does not download any models.
+It asks where to install, where your models are, and which engines to build. **Pressing Enter takes the engines that fit your computer.** Each downloads about 50 MB and takes a few minutes. It does not download any models. On a graphics chip that was never tested it says so and suggests none, and you can still choose. If an engine can't be built, it tells you why and how to fix it.
 
 **Connect it to Unsloth**
 1. In Unsloth's settings, choose `~/.local/share/aimd/bin` as the custom llama.cpp folder.
 2. Restart Unsloth and load a model.
 3. If something is wrong, run `~/.local/share/aimd/bin/aimd doctor`. It says how to fix each problem.
 
-**Models it was tested with:** [Qwen4](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), [Muse](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) and [NemoChonk](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) in the GSQ-RCO versions by ISTA-DASLab. Qwen4 needs both of its files in one folder. The drafter for Qwen4 has to be converted once: [how](https://github.com/Coolbuster10/citron/blob/aimd/README-880M.md#dflash2-drafter-for-coding-agents-dblaze-ft).
+**Models it was tested with:** [Qwen4](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), [Muse](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) and [NemoChonk](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) in the GSQ-RCO versions by ISTA-DASLab. Qwen4 needs both of its files in one folder.
+
+**Faster code with Qwen4:** run `~/.local/share/aimd/bin/aimd drafter`. It downloads [DBlaze-FT](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B) by nxtlvltech (801 MB, Apache 2.0), converts it and keeps 551 MB. It shows this and asks first.
 
 ## Commands
 
@@ -68,28 +139,30 @@ They are in `~/.local/share/aimd/bin`.
 | Command | |
 |---|---|
 | `aimd status` | the model that runs now, its engine, and the free memory |
-| `aimd doctor` | checks everything, and says how to fix a problem |
+| `aimd doctor` | checks everything, shows the commands that fix a problem, and says which engine really runs each model |
 | `aimd models` | the models on this computer |
 | `aimd explain FILE` | which engine would run this model, and why |
 | `aimd build qwen4` | downloads and builds an engine. Also `nemochonk` and `muse`. Needed again after an update of Ruby |
+| `aimd drafter` | downloads and converts the drafter for Qwen4. Asks first |
 | `aimd rollback` | goes back to the llama.cpp used before |
 | `aimd notify off` | no notifications. `problems` is the default, `all` shows everything |
 | `aimd engine off` | runs NemoChonk on llama.cpp: slower, but it needs less memory |
 | `aimd photos on` | lets NemoChonk see photos, on llama.cpp only |
 | `aimd ngram off` | NemoChonk no longer drafts text that was in the chat before |
 
-Settings are in `~/.config/aimd/config.json`. `aimd` without a command lists them. The one you may need: `"drafter": "/path/file.gguf"`, the drafter for Qwen4. Keep that file outside your models folder.
+Settings are in `~/.config/aimd/config.json`. `aimd` without a command lists them.
 
 ## Uninstall
 
 1. **First clear the custom llama.cpp folder in Unsloth.** Otherwise no model loads.
-2. Run `~/.local/share/aimd/install --uninstall`. It removes AIMD, its settings and the engines it built. Your models stay.
+2. Run `~/.local/share/aimd/install --uninstall`. It removes AIMD, its settings, the engines it built and the drafter it downloaded. Your models stay.
+3. If you raised the graphics memory limit, [undo that](#before-you-install-the-graphics-memory-limit) too.
 
 To update, run `git pull` and `./install` again. To switch AIMD off for a while, only do step 1.
 
 ## Known limits
 
-- **One laptop, one tester.** On any other GPU, the engines for Qwen4 and NemoChonk may refuse to start.
+- **One laptop, one tester.** On any other graphics chip, the engines for Qwen4 and NemoChonk are used only if you choose them, and may fail or write wrong text.
 - **One model at a time.** A second one waits up to 30 seconds for the first to unload.
 - **NemoChonk needs about 26.5 GiB of free memory,** so close your browser first. With less it does not load, and a message says how much is missing. Only the IQ2_XXS file works.
 - **Qwen4 answers one request at a time** and does not support every option, such as `response_format`. It sees pictures only with the model's `mmproj` file in the same folder.

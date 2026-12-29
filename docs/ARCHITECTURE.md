@@ -202,6 +202,10 @@ the model folders and that setting. The project's name comes from `lib/launcher/
 a few Ruby gems at fixed versions. All of it stays in `engines/` in the AIMD folder. A new version gets a new folder, and the setting changes only after
 the build has succeeded. Uninstalling removes that folder and the settings that name it.
 
+`needs.py` knows what each engine needs: graphics memory limit, RAM, programs and Ruby. The installer uses it for its suggestion and `aimd doctor` for its
+checks, so both show the same commands. They are only shown, never run. Each Ruby engine keeps a link to the Ruby it was built with, because compiled extensions
+only run with that one and Unsloth may start AIMD with another `PATH`.
+
 ## Source of AIMD Core
 
 **The patched build** is `ggml-org/llama.cpp` at the commit in `patches/base` (b13710, MIT) plus the files in `patches/`. `build-llama` builds it.
