@@ -12,6 +12,8 @@ AIMD runs or builds these, which stay under their own licences:
 | [llama.cpp for Citron](https://github.com/kazuho/llama.cpp) | Kazuho Oku, on llama.cpp | MIT | Part of both engines |
 | [Rake](https://github.com/ruby/rake), [WEBrick](https://github.com/ruby/webrick), [Puma](https://github.com/puma/puma), [Rack](https://github.com/rack/rack), [nio4r](https://github.com/socketry/nio4r), [base64](https://github.com/ruby/base64) | Their authors | MIT, BSD | Ruby gems, downloaded when an engine is built |
 
+`aimd drafter` downloads [DBlaze-FT](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B) by nxtlvltech, Apache-2.0, a retrained version of [RadixArk's drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), Apache-2.0. Its licence and notice are kept beside the converted file. The README and the doctor point to [ruby-build](https://github.com/rbenv/ruby-build) (MIT) for Ruby.
+
 The models are not part of AIMD and have their own licences. The GSQ-RCO versions are by ISTA-DASLab.
 
 The Qwen4 port and the NemoChonk engine only write tool calls that fit the tool's schema. The idea is llama.cpp's, the code is ours.

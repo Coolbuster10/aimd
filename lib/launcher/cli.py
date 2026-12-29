@@ -2,7 +2,7 @@
 import os
 import sys
 
-from . import citron, config, core, doctor, engines, gguf, loading, nemochonk, notify, router, status
+from . import citron, config, core, doctor, drafter as qwen4_drafter, engines, gguf, loading, nemochonk, notify, router, status
 from .name import COMMAND, NAME
 
 HUB = "~/.cache/huggingface/hub"
@@ -14,6 +14,7 @@ USAGE = f"""usage: {COMMAND} status         the model that runs now, its engine 
        {COMMAND} models         the models on this laptop
        {COMMAND} doctor         checks everything {NAME} needs, and says how to fix a problem
        {COMMAND} build qwen4|nemochonk|muse  download and build the faster engine for this model, and use it
+       {COMMAND} drafter        download and convert the drafter for Qwen4, which makes writing code faster. Asks first
        {COMMAND} update FOLDER  run models on the patched llama.cpp in this folder from now on
        {COMMAND} rollback       go back to the one before
        {COMMAND} photos on|off  whether NemoChonk can see photos. Off saves memory
@@ -28,7 +29,8 @@ Settings in {config.PATH}, all optional:
   "core"           the folder of the patched llama.cpp, or "unsloth" to switch back to Unsloth's own
   "load_without_mmap"  false: load models exactly as Unsloth asks
   "nemochonk_drafter"  true: use the drafter with NemoChonk
-  "nemochonk_engine"   the folder of the engine made for NemoChonk"""
+  "nemochonk_engine"   the folder of the engine made for NemoChonk
+  "untested_gpu"   true: also try the engines on an AMD graphics chip that was never tested"""
 
 
 def main(args, folder):
@@ -44,6 +46,8 @@ def main(args, folder):
         if len(args) == 2 and args[0] == "build" and args[1] in engines.SETTINGS:
             engines.build(args[1])
             return 0
+        if args == ["drafter"]:
+            return qwen4_drafter.get(lambda: input("Download it now? yes or no [no]: "))
         if len(args) == 2 and args[0] == "update":
             return update(args[1])
         if args == ["rollback"]:
@@ -58,6 +62,9 @@ def main(args, folder):
             return notifications(args[1])
     except BrokenPipeError:
         return 0
+    except EOFError:
+        print(f"{COMMAND}: no answer, so nothing was done", file=sys.stderr)
+        return 1
     except (OSError, ValueError, doctor.Problem) as error:
         print(f"{COMMAND}: {error}", file=sys.stderr)
         return 1
