@@ -10,6 +10,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
+from launcher import needs
 from launcher.name import COMMAND, NAME
 
 SETTINGS = f".config/{COMMAND}/config.json"
@@ -56,6 +57,8 @@ class Install(unittest.TestCase):
         return done.returncode, done.stdout + done.stderr
 
     def install(self, *args, answers=""):
+        if args and not {"--engines", "--uninstall"} & set(args):
+            args = (*args, "--engines", "none")  # the suggestion depends on the computer
         return self.run_it(f"{ROOT}/install", *args, answers=answers)
 
     def settings(self):
@@ -63,7 +66,7 @@ class Install(unittest.TestCase):
             return json.load(file)
 
     def test_install_use_and_uninstall_leaves_nothing_behind(self):
-        status, said = self.install(answers=f"{self.folder}\n\n\n")
+        status, said = self.install(answers=f"{self.folder}\n\nnone\n")
         self.assertEqual(status, 0, said)
         self.assertIn(f"Unsloth also uses:\n  {self.home}/my models", said)
         self.assertIn(f"{self.folder}/bin", said)
@@ -90,12 +93,14 @@ class Install(unittest.TestCase):
         for tool in ("git", "gem", "ruby", "make", "cmake", "cc", "c++", "glslc", "ninja"):  # stand-ins: nothing is downloaded
             with open(f"{self.home}/tools/{tool}", "w") as file:
                 file.write("""#!/bin/sh
-case "$*" in *RUBY_VERSION*) echo 3.4;; *ruby.h*) echo /etc/passwd;; *ruby_version*) echo 3.4.0;; *rake*) mkdir -p bin; echo made > bin/citron;; esac
+here=$(dirname "$0")
+case "$*" in *RUBY_VERSION*) printf '%s\\n' "$here/ruby" 3.4.9 3.4.0 "$here";; *rake*) mkdir -p bin; echo made > bin/citron;; esac
 case "$*" in *"$FAIL"*) [ -z "$FAIL" ] || exit 1;; esac
 """)
             os.chmod(f"{self.home}/tools/{tool}", 0o755)
-        if not os.path.isfile("/usr/include/vulkan/vulkan.h"):
-            self.skipTest("no Vulkan headers here")
+        open(f"{self.home}/tools/ruby.h", "w").close()
+        if needs.missing_tools(["muse"]) or not needs.gpu.amd():
+            self.skipTest("no Vulkan headers or no AMD graphics chip here")
         self.assertIn("there is no engine qwen5", self.install("--folder", self.folder, "--yes", "--engines", "qwen5")[1])
         self.assertFalse(os.path.exists(self.folder))
         status, said = self.install("--folder", self.folder, "--yes", "--engines", "qwen4,nemochonk")
@@ -103,6 +108,7 @@ case "$*" in *"$FAIL"*) [ -z "$FAIL" ] || exit 1;; esac
         settings = self.settings()
         self.assertTrue(os.path.isfile(settings["citron"] + "/bin/citron"))
         self.assertTrue(settings["nemochonk_engine"].endswith("/engine"))
+        self.assertEqual(os.readlink(settings["citron"] + "/ruby"), f"{self.home}/tools")
         self.assertIn("already built", self.run_it(f"{self.folder}/bin/{COMMAND}", "build", "qwen4")[1])
         with open(os.path.join(self.home, SETTINGS), "w") as file:
             json.dump({**settings, "notify": "off"}, file)
@@ -114,6 +120,16 @@ case "$*" in *"$FAIL"*) [ -z "$FAIL" ] || exit 1;; esac
         self.assertFalse(os.path.exists(self.folder))
         self.assertEqual(self.settings(), {"model_folders": [f"{self.home}/my models"], "notify": "off"})
 
+    def test_nothing_is_installed_while_a_tool_is_missing(self):
+        with open(f"{self.home}/tools/python3", "w") as file:  # the only programs there: no compiler, no Ruby
+            file.write("")
+        done = subprocess.run([sys.executable, "-I", f"{ROOT}/install", "--folder", self.folder, "--yes", "--engines", "qwen4"], capture_output=True, text=True,
+                              env={"HOME": self.home, "PATH": f"{self.home}/tools"}, timeout=20)
+        self.assertEqual(done.returncode, 1)
+        for text in ("!!  CANNOT BUILD: qwen4", "Missing: git, cmake", "Ruby 3.4", "--engines none", "SLOWER"):
+            self.assertIn(text, done.stdout)
+        self.assertFalse(os.path.exists(self.folder))
+
     def test_an_engine_that_cannot_be_built_changes_no_setting(self):
         for tool in ("git", "gem"):
             with open(f"{self.home}/tools/{tool}", "w") as file:
@@ -122,6 +138,8 @@ case "$*" in *"$FAIL"*) [ -z "$FAIL" ] || exit 1;; esac
         status, said = self.install("--folder", self.folder, "--yes", "--engines", "qwen4")
         self.assertEqual(status, 1, said)
         self.assertIn("is installed, but not every engine: qwen4", said)
+        self.assertIn("!!  NOT BUILT: qwen4", said)
+        self.assertIn("SLOWER", said)
         self.assertNotIn("citron", self.settings())
 
     def test_the_options_ask_nothing(self):

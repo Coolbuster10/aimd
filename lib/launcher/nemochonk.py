@@ -10,7 +10,7 @@ import os
 import re
 import time
 
-from . import citron, config, gguf, gpu
+from . import citron, config, gguf, gpu, needs
 from .name import COMMAND
 
 ARCHITECTURE = "nemochonk"
@@ -32,7 +32,7 @@ WORKING = 5 << 28  # 1.25 GiB for compute and upload buffers
 CONTEXT = 65536  # unless the owner chose another size. Measured up to this one
 PER_TOKEN = 10 << 10  # of context
 MARGIN = 256 << 20  # the desktop's share of the GPU changes all the time
-MEMORY = "/sys/class/drm/card*/device/mem_info_{}_total"
+gpu_limit = gpu.limit
 
 # Drafts text that was in the chat before. Editing a file is a third faster, a new story 2% slower.
 NGRAM = ["--spec-type", "ngram-mod", "--spec-ngram-mod-n-match", "24", "--spec-ngram-mod-n-min", "48", "--spec-ngram-mod-n-max", "64"]
@@ -91,16 +91,6 @@ def expert_layers(header):
         if match:
             sizes[int(match[1])] = sizes.get(int(match[1]), 0) + header.tensor_size(name)
     return sorted(sizes.items())
-
-
-def gpu_limit():
-    """What the GPU may use, its own memory and the shared RAM together."""
-    total = 0
-    for kind in ("vram", "gtt"):
-        for path in glob.glob(MEMORY.format(kind)):
-            with open(path, encoding="ascii") as file:
-                total += int(file.read())
-    return total
 
 
 def layers_on_cpu(path, context, extra, room):
@@ -227,17 +217,19 @@ def engine_command(args, size, photos, drafter, ngram=True):
         level = effort(args)
         given = citron.options(without(args, {"--chat-template-kwargs", *DRAFTING, *NGRAM[2::2]}, {"--spec-default"}))
         port = int(given.get("--port", 8080))
+        citron.check_gpu()
     except (citron.No, ValueError) as error:
         raise No(str(error)) from None
-    if not any(card.kind in citron.GPUS for card in gpu.cards()):
-        raise No("it was not tested on this GPU")
     asked = size
     memory, room = citron.available() - ENGINE_ITSELF - ENGINE_SPARE, gpu_limit() - gpu.used() - MARGIN
     most = (min(memory, room) - ENGINE_SIZE) // ENGINE_PER_TOKEN
     size = next((n for n in (asked, *ENGINE_CONTEXTS) if n <= min(asked, most)), None)
     if size is None:
         missing = ENGINE_SIZE + ENGINE_PER_TOKEN * min(asked, ENGINE_CONTEXTS[-1]) - min(memory, room)
-        raise No(f"{missing / 2**30:.2f} GiB of {'memory' if memory < room else 'graphics memory'} is missing. Close some apps, then load the model again")
+        advice = "Close some apps, then load the model again"
+        if gpu_limit() < needs.LIMIT["nemochonk"] * needs.GIB:
+            advice = f"Linux lets the graphics chip use only {gpu_limit() / 2**30:.1f} GiB. This shows how to change that: {COMMAND} doctor"
+        raise No(f"{missing / 2**30:.2f} GiB of {'memory' if memory < room else 'graphics memory'} is missing. {advice}")
     line += ["--listen", f"{given.get('--host', '127.0.0.1')}:{port}", "--model", given["--model"], "--context-size", str(size)]
     for option, value in (("--model-id", given.get("--alias")), ("--api-key-file", given.get("--api-key-file")),
                           ("--reasoning", level)):

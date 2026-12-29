@@ -21,7 +21,7 @@ DIMENSIONS = {
 }
 TYPES = set("F32 BF16 Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0 IQ1_S IQ1_M IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS".split())
 DRAFTER_TYPES = {"F32", "BF16", "Q8_0"}
-GPUS = {("0x1002", "0x150e")}  # Radeon 880M and 890M, the only ones this was tested on
+GPUS = gpu.TESTED
 
 MIB = 1 << 20
 SPARE = 4096 * MIB  # must stay free for the rest of the laptop
@@ -144,7 +144,7 @@ def check_model(path):
 
 
 def check_gpu():
-    if not any(card.kind in GPUS for card in gpu.cards()):
+    if not gpu.tested() and not (gpu.amd() and config.read().get("untested_gpu")):
         raise No("it was not tested on this GPU")
 
 
@@ -222,11 +222,15 @@ def command(args, env):
     return line, port, note
 
 
-def environment(env):
-    """Citron brings its own llama.cpp, so Unsloth's library folder must not get in the way."""
+def environment(env, folder=None):
+    """For the engine in this folder. It brings its own llama.cpp, so Unsloth's library folder must not get in the way."""
+    folder = folder or config.path("citron") or ""
     dropped = ("LD_LIBRARY_PATH", "LD_PRELOAD", "RUBYOPT", "RUBYLIB")
     env = {**{k: v for k, v in env.items() if k not in dropped}, "CITRON_ANY_GPU": "1"}
-    gems = os.path.join(config.path("citron") or "", "gems")  # there if engines.py built it
+    # Both are there if engines.py built it.
+    gems, ruby = os.path.join(folder, "gems"), os.path.join(folder, "ruby")
     if os.path.isdir(gems):
         env["GEM_PATH"] = gems
+    if os.path.isdir(ruby):
+        env["PATH"] = f"{ruby}:{env.get('PATH', os.defpath)}"
     return env

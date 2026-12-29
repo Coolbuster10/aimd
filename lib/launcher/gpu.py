@@ -3,6 +3,9 @@ import os
 import re
 
 DRM = "/sys/class/drm"
+AMD = "0x1002"
+VENDORS = {AMD: "AMD", "0x8086": "Intel", "0x10de": "NVIDIA"}
+TESTED = {(AMD, "0x150e")}  # Radeon 880M and 890M share this number. Only the 880M was tested
 
 
 class Card:
@@ -17,9 +20,8 @@ class Card:
         except OSError:
             return None
 
-    def used(self):
-        """Bytes in use, its own memory and the shared RAM together."""
-        return sum(int(self._read(name) or 0) for name in ("mem_info_vram_used", "mem_info_gtt_used"))
+    def bytes(self, *names):
+        return sum(int(self._read(f"mem_info_{name}") or 0) for name in names)
 
 
 def cards():
@@ -31,4 +33,29 @@ def cards():
 
 
 def used():
-    return sum(card.used() for card in cards())
+    """Bytes in use, the chip's own memory and the shared RAM together."""
+    return sum(card.bytes("vram_used", "gtt_used") for card in cards())
+
+
+def limit():
+    """What the GPU may use, its own memory and the shared RAM together."""
+    return sum(card.bytes("vram_total", "gtt_total") for card in cards())
+
+
+def own():
+    """The memory that belongs to the chip alone."""
+    return sum(card.bytes("vram_total") for card in cards())
+
+
+def tested():
+    return any(card.kind in TESTED for card in cards())
+
+
+def amd():
+    return any(card.kind[0] == AMD for card in cards())
+
+
+def name():
+    if tested():
+        return "Radeon 880M or 890M"
+    return " and ".join(f"{VENDORS.get(vendor, vendor)} {device}" for vendor, device in (card.kind for card in cards()) if vendor) or "none found"

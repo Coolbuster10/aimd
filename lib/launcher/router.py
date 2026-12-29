@@ -4,7 +4,7 @@ import sys
 import threading
 import time
 
-from . import child, citron, config, core, gguf, loading, nemochonk, notify, reclaim, status, turn
+from . import child, citron, config, core, gguf, loading, needs, nemochonk, notify, reclaim, status, turn
 from .name import COMMAND, NAME
 
 PROBES = {"-h", "--help", "--usage", "--version", "--list-devices"}
@@ -103,6 +103,8 @@ def special(args, files):
     say(args, files, citron.NAME, note, asked_context(command))
     model = name(args, files)
     failure = child.run(command, where, citron.environment(os.environ), on_its_engine(model, citron.NAME), model=model)
+    if needs.low(["qwen4"]):
+        failure += f", probably because of the low graphics memory limit, see {COMMAND} doctor"
     return "failed", f"Citron failed before it was ready ({failure}) and its memory is free again"
 
 
@@ -131,7 +133,7 @@ def made_for_it(args, files, context, photos, drafter, ngram):
         return ("fallback", f"not the {nemochonk.ENGINE}: {error}") if config.path("nemochonk_engine") else (None, "")
     say(args, files, nemochonk.ENGINE, note, asked_context(command))
     model = name(args, files)
-    failure = child.run(command, where, citron.environment(os.environ), on_its_engine(model, f"the {nemochonk.ENGINE}"),
+    failure = child.run(command, where, citron.environment(os.environ, config.path("nemochonk_engine")), on_its_engine(model, f"the {nemochonk.ENGINE}"),
                         nemochonk.LEAST, warn=nemochonk.ENGINE_WARN, relieve=reclaim.idle_apps, model=model)
     return "failed", f"the {nemochonk.ENGINE} failed before it was ready ({failure}) and its memory is free again"
 

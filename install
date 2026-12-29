@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 """Installs, updates or uninstalls the project for the current user. Nothing outside the chosen folder changes, except the
-settings file. The faster engines are downloaded and built only if you name them. Models, Unsloth and the system are never touched."""
+settings file. It suggests the faster engines that fit this computer, then downloads and builds them. Models, Unsloth and the system are never touched."""
 import argparse
 import json
 import os
@@ -13,7 +13,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(HERE, "lib"))
 
-from launcher import config, core, engines, unsloth  # noqa: E402
+from launcher import config, core, engines, needs, unsloth  # noqa: E402
 from launcher.name import COMMAND, NAME  # noqa: E402
 
 PARTS = ("bin/cli", "bin/llama-server", "lib/launcher", "patches", "build-llama",
@@ -102,21 +102,31 @@ def install(folder, models, wanted):
     if added or new_settings:
         config.write(model_folders=[*settings.get("model_folders", []), *added])
     core.link(os.path.join(folder, "bin"), core.patched()[0] or core.folder())
+    print(f"\n{NAME} is {'updated' if before else 'installed'} in {folder}", flush=True)
+    failed = [name for name in wanted if subprocess.run([command, "build", name]).returncode]
     print(f"""
-{NAME} is {'updated' if before else 'installed'} in {folder}
-
 Connect it to Unsloth:
   1. In Unsloth's settings, choose this as the custom llama.cpp folder:
        {folder}/bin
-  2. Restart Unsloth, then load a model. A notification says which engine runs it.
-  3. If something is wrong, run: {folder}/bin/{COMMAND} doctor
+  2. Restart Unsloth, then load a model. A notification says when a slower engine runs it.
+  3. If something is wrong, run: {command} doctor
 
-To uninstall, first clear that setting in Unsloth, then run: {folder}/install --uninstall""", flush=True)
+To uninstall, first clear that setting in Unsloth, then run: {folder}/install --uninstall""")
+    if "qwen4" in wanted and "qwen4" not in failed and not config.path("drafter"):
+        print(f"\nOptional, makes Qwen4 write code much faster. It shows the size and the license first: {command} drafter")
     if core.problem():
-        print("\nUnsloth's own llama.cpp was not found. Install Unsloth and let it download llama.cpp first.")
-    failed = [name for name in wanted if subprocess.run([command, "build", name]).returncode]
+        loud("UNSLOTH'S LLAMA.CPP WAS NOT FOUND", "No model runs without it. Install Unsloth and let it download llama.cpp.")
+    low = needs.low(wanted)
+    if low:
+        loud("BEFORE YOU LOAD A MODEL: THE GRAPHICS MEMORY LIMIT IS TOO LOW", needs.limit_help(low) + "\nThe README says how to undo it.")
     if failed:
-        raise Stop(f"\n{NAME} is installed, but not every engine: {', '.join(failed)}. Those models run on llama.cpp until you build it: {command} build {failed[0]}")
+        loud(f"NOT BUILT: {', '.join(failed)}", f"{needs.names(failed)} will run on llama.cpp, which is SLOWER. The reason is in the messages above.\n"
+             "To try again:\n" + "\n".join(f"    {command} build {name}" for name in failed))
+        raise Stop(f"\n{NAME} is installed, but not every engine: {', '.join(failed)}")
+
+
+def loud(title, text):
+    print("\n".join(["", "=" * 78, f"!!  {title}", "", text, "=" * 78]), flush=True)
 
 
 def remove(path):
@@ -171,7 +181,7 @@ def main():
     parser = argparse.ArgumentParser(prog="install", description=__doc__)
     parser.add_argument("--folder", help="where to install")
     parser.add_argument("--models", action="append", help="a folder with models. Can be given more than once")
-    parser.add_argument("--engines", help="faster engines to download and build: qwen4, nemochonk, muse, separated by commas, or all")
+    parser.add_argument("--engines", help="faster engines to download and build: qwen4, muse, nemochonk, separated by commas, or all, or none")
     parser.add_argument("--yes", action="store_true", help="ask nothing and use the suggestions")
     parser.add_argument("--uninstall", action="store_true")
     options = parser.parse_args()
@@ -192,13 +202,31 @@ def main():
     for path in models:
         if not os.path.isdir(path):
             raise Stop(f"there is no folder {path}")
-    names = options.engines
+    wanted = choose(options.engines, options.yes or bool(options.folder and options.models is not None))
+    problem = needs.missing_help(wanted)
+    if problem:
+        loud(f"CANNOT BUILD: {', '.join(wanted)}", f"{problem}\n\nThen run this again. Or install without them: ./install --engines none\n"
+             f"{needs.names(wanted)} would then run on llama.cpp, which is SLOWER.")
+        raise Stop("\nNothing was installed yet")
+    return install(full(folder), models, wanted)
+
+
+def choose(names, silent):
+    """The engines to build."""
+    suggestion = ",".join(needs.suggested()) or "none"
     if names is None:
-        names = "none" if options.yes or options.folder and options.models is not None else ask("Faster engines to download and build now: qwen4, nemochonk, muse, all or none", "none")
+        print(f"\n{needs.about()}\n")
+        if silent:
+            names = suggestion
+            print(f"Engines to build: {names}")
+        else:
+            print("Faster engines to download and build, about 50 MB and some minutes each:\n"
+                  + "\n".join(f"  {name:<10} for {model}" for name, model in needs.MODELS.items()))
+            names = ask("Which ones? Names with commas, all or none. Enter takes the suggestion", suggestion)
     wanted = {"all": list(engines.SETTINGS), "none": []}.get(names, names.replace(",", " ").split())
     if set(wanted) - set(engines.SETTINGS):
         raise Stop(f"there is no engine {', '.join(sorted(set(wanted) - set(engines.SETTINGS)))}. Known are {', '.join(engines.SETTINGS)}")
-    return install(full(folder), models, wanted)
+    return wanted
 
 
 def found_models(yes):

@@ -7,8 +7,7 @@ import os
 import shutil
 import subprocess
 
-from . import config, core
-from .name import COMMAND
+from . import config, core, gpu, needs
 
 HERE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 FOLDER = os.path.join(HERE, "engines")
@@ -24,9 +23,6 @@ NEMOCHONK = [("engine", GITHUB + "citri-museglimmer15-rx7900xtx", "25655700ae020
 NEMOCHONK_GEMS = ["rake:13.4.2", "base64:0.3.0", "nio4r:2.8.1", "puma:8.2.1", "rack:3.2.9"]
 LLAMA = "deps/llama.cpp"  # the submodule that both need. The other one is for an option that is not used here.
 
-TOOLS = {"qwen4": ("git", "cmake", "make", "cc", "c++", "glslc", "ruby", "gem"), "muse": ("git", "cmake", "ninja", "c++", "glslc")}
-TOOLS["nemochonk"] = TOOLS["qwen4"]
-
 
 class Failed(ValueError):
     """What went wrong, and what to do."""
@@ -36,29 +32,20 @@ def run(*command, folder=None, gems=None):
     # LD_LIBRARY_PATH and Ruby's own variables may belong to the program that started this one.
     env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "RUBYOPT", "RUBYLIB", "GEM_HOME", "GEM_PATH")}
     if gems:
-        env.update(GEM_PATH=gems, GEM_HOME=gems)
+        env.update(GEM_PATH=gems, GEM_HOME=gems, PATH=f"{needs.ruby().folder}:{env['PATH']}")
     try:
         subprocess.run(["nice", *command], cwd=folder, env=env, check=True)
     except (OSError, subprocess.CalledProcessError):
-        raise Failed(f"this step failed: {' '.join(command)}\nIts message is above. The models run as before. To try again: {COMMAND} build") from None
+        raise Failed(f"this step failed: {' '.join(command)}\nIts message is above. The models run as before. To try again: {needs.command()} build") from None
 
 
-def answer(*command):
-    return subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
-
-
-def check_tools(name):
-    missing = [tool for tool in TOOLS[name] if not shutil.which(tool)]
-    if "ruby" in TOOLS[name] and "ruby" not in missing:
-        major, minor = map(int, answer("ruby", "-e", "print RUBY_VERSION[/\\d+\\.\\d+/]").split("."))
-        if (major, minor) < (3, 4):
-            missing.append("Ruby 3.4 or later")
-        if not os.path.isfile(answer("ruby", "-e", "print File.join(RbConfig::CONFIG['rubyhdrdir'], 'ruby.h')")):
-            missing.append("Ruby's development headers")
-    if not any(os.path.isfile(f"{root}/include/vulkan/vulkan.h") for root in ("/usr", "/usr/local")):
-        missing.append("the Vulkan headers")
-    if missing:
-        raise Failed(f"missing: {', '.join(missing)}. Install this with your package manager, then run: {COMMAND} build {name}")
+def check(name):
+    """Failed if this engine cannot be built or used here."""
+    if name != "muse" and not gpu.amd():
+        raise Failed(f"{name} needs an AMD graphics chip. Found: {gpu.name()}")
+    problem = needs.missing_help([name])
+    if problem:
+        raise Failed(f"{name} was not built.\n{problem}\nThen run: {needs.command()} build {name}")
 
 
 def fetch(folder, address, commit):
@@ -77,12 +64,8 @@ def ruby_engine(target, sources, wanted):
     main = os.path.join(target, sources[0][0])
     run("git", "submodule", "update", "--init", "--depth", "1", LLAMA, folder=main)
     run("ruby", os.path.join(gems, "bin", "rake"), "compile", folder=main, gems=gems)
+    os.symlink(needs.ruby().folder, os.path.join(main, "ruby"))  # compiled Ruby extensions only run with the Ruby they were built for
     return main
-
-
-def ruby():
-    """Compiled Ruby extensions only fit the version they were built for."""
-    return answer("ruby", "-e", "print RbConfig::CONFIG['ruby_version']")
 
 
 def place(name):
@@ -95,11 +78,11 @@ def place(name):
                 digest.update(patch.read())
         return os.path.join(FOLDER, f"llama-{digest.hexdigest()[:8]}")
     commits = "-".join(commit[:7] for _, _, commit in (CITRON if name == "qwen4" else NEMOCHONK))
-    return os.path.join(FOLDER, f"{name}-{commits}-ruby{ruby()}")
+    return os.path.join(FOLDER, f"{name}-{commits}-ruby{needs.ruby().abi}")
 
 
 def build(name):
-    check_tools(name)
+    check(name)
     target = place(name)
     main = os.path.join(target, "engine") if name == "nemochonk" else target
     if os.path.exists(os.path.join(target, DONE)):
@@ -118,6 +101,9 @@ def build(name):
         with open(os.path.join(target, DONE), "w", encoding="utf-8"):
             pass
     changes = {SETTINGS[name]: main}
+    if name != "muse" and not gpu.tested():
+        print(f"{name}: UNTESTED on this graphics chip ({gpu.name()}). It will be tried because you chose it.")
+        changes["untested_gpu"] = True
     if name == "muse":
         before = config.path("core") or core.OFF
         if before != main:
@@ -131,7 +117,7 @@ def remove(folder):
     built = os.path.join(folder, "engines")
     if not os.path.isdir(built):
         return
-    inside = [name for name in (*SETTINGS.values(), "core_before") if (config.path(name) or "").startswith(built + os.sep)]
+    inside = [name for name in (*SETTINGS.values(), "core_before", "drafter") if (config.path(name) or "").startswith(built + os.sep)]
     if inside:
-        config.write(**dict.fromkeys(inside))
+        config.write(**dict.fromkeys([*inside, "untested_gpu"]))
     shutil.rmtree(built)

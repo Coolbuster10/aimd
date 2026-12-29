@@ -88,7 +88,7 @@ class Commands(unittest.TestCase):
         self.settings(core="~/nowhere", citron="~/nowhere", model_folders=["/not/there"])
         status, said = self.run_command("doctor")
         self.assertEqual(status, 1)
-        for text in ("the model folder /not/there is missing", f"To go back: {COMMAND} rollback", "Build it again", f"{NAME} is off"):
+        for text in ("the model folder /not/there is missing", f"{COMMAND} rollback", f"{COMMAND} build qwen4", f"{NAME} is off", "What really runs your models, once", "SLOWER"):
             self.assertIn(text, said)
 
     def test_doctor_on_a_working_setup(self):
