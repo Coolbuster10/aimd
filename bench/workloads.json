@@ -1,0 +1,34 @@
+{
+  "code": {
+    "max_tokens": 512,
+    "messages": [{"role": "user", "content": "Write a Python module with a class LRUCache(capacity) that supports get, put, delete, resize and a hit-rate property, in O(1) per operation, without functools or OrderedDict. Include type hints, short docstrings and a unittest suite covering eviction order and resizing. Reply with the code only."}]
+  },
+  "agent": {
+    "max_tokens": 512,
+    "messages": [
+      {"role": "system", "content": "You are a coding agent working in a small Python repository. Use the tools to read and edit files and to run the tests. Make the smallest correct change. When the tests pass, explain the fix briefly."},
+      {"role": "user", "content": "test_ranges.py fails: merging touching ranges gives the wrong answer. Find the bug and fix it, then add a test for empty input."},
+      {"role": "assistant", "content": "I'll look at the module and its tests first.", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"ranges.py\"}"}}]},
+      {"role": "tool", "tool_call_id": "call_1", "content": "from __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom typing import Iterable\n\n\n@dataclass(frozen=True, order=True)\nclass Range:\n    \"\"\"A half-open range of integers: start <= x < stop.\"\"\"\n\n    start: int\n    stop: int\n\n    def __post_init__(self) -> None:\n        if self.stop < self.start:\n            raise ValueError(f\"stop {self.stop} is before start {self.start}\")\n\n    def __len__(self) -> int:\n        return self.stop - self.start\n\n    def contains(self, value: int) -> bool:\n        return self.start <= value < self.stop\n\n    def overlaps(self, other: \"Range\") -> bool:\n        return self.start < other.stop and other.start < self.stop\n\n\ndef merge(ranges: Iterable[Range]) -> list[Range]:\n    \"\"\"Merge overlapping and touching ranges into the fewest sorted ranges.\"\"\"\n    merged: list[Range] = []\n    for current in sorted(ranges):\n        if merged and merged[-1].overlaps(current):\n            last = merged.pop()\n            merged.append(Range(last.start, current.stop))\n        else:\n            merged.append(current)\n    return merged\n\n\ndef total(ranges: Iterable[Range]) -> int:\n    \"\"\"How many integers the ranges cover, counting each one once.\"\"\"\n    return sum(len(r) for r in merge(ranges))\n"},
+      {"role": "assistant", "content": "", "tool_calls": [{"id": "call_2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"test_ranges.py\"}"}}]},
+      {"role": "tool", "tool_call_id": "call_2", "content": "import unittest\n\nfrom ranges import Range, merge, total\n\n\nclass MergeTest(unittest.TestCase):\n    def test_separate_ranges_stay_separate(self):\n        self.assertEqual(merge([Range(5, 7), Range(0, 2)]), [Range(0, 2), Range(5, 7)])\n\n    def test_overlapping_ranges_are_merged(self):\n        self.assertEqual(merge([Range(0, 4), Range(2, 6)]), [Range(0, 6)])\n\n    def test_touching_ranges_are_merged(self):\n        self.assertEqual(merge([Range(0, 3), Range(3, 5)]), [Range(0, 5)])\n\n    def test_nested_range_does_not_shrink_the_result(self):\n        self.assertEqual(merge([Range(0, 10), Range(2, 4)]), [Range(0, 10)])\n\n    def test_total_counts_once(self):\n        self.assertEqual(total([Range(0, 4), Range(2, 6), Range(6, 8)]), 8)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"},
+      {"role": "assistant", "content": "", "tool_calls": [{"id": "call_3", "type": "function", "function": {"name": "run_tests", "arguments": "{}"}}]},
+      {"role": "tool", "tool_call_id": "call_3", "content": "F.F..\n======================================================================\nFAIL: test_nested_range_does_not_shrink_the_result (__main__.MergeTest)\nAssertionError: Lists differ: [Range(start=0, stop=4)] != [Range(start=0, stop=10)]\n======================================================================\nFAIL: test_touching_ranges_are_merged (__main__.MergeTest)\nAssertionError: Lists differ: [Range(start=0, stop=3), Range(start=3, stop=5)] != [Range(start=0, stop=5)]\n----------------------------------------------------------------------\nRan 5 tests in 0.001s\n\nFAILED (failures=2)"},
+      {"role": "user", "content": "There are two failures, so fix both. Write the complete corrected ranges.py with write_file."}
+    ],
+    "tools": [
+      {"type": "function", "function": {"name": "read_file", "description": "Read a text file in the repository.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Path relative to the repository root"}}, "required": ["path"]}}},
+      {"type": "function", "function": {"name": "write_file", "description": "Replace a file with new content.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Path relative to the repository root"}, "content": {"type": "string", "description": "The complete new content"}}, "required": ["path", "content"]}}},
+      {"type": "function", "function": {"name": "run_tests", "description": "Run the unit tests and return their output.", "parameters": {"type": "object", "properties": {}}}}
+    ]
+  },
+  "english": {
+    "max_tokens": 512,
+    "messages": [{"role": "user", "content": "Explain to a curious adult why the sky is blue but sunsets are red, and why clouds are white. Use plain English, no headings and no lists, in about 350 words."}]
+  },
+  "long": {
+    "max_tokens": 256,
+    "document": true,
+    "messages": [{"role": "user", "content": "Summarise the document above for a software developer in one paragraph, then name the three changes that matter most when moving from HTTP/1.1."}]
+  }
+}

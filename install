@@ -1,0 +1,226 @@
+#!/usr/bin/python3 -I
+"""Installs, updates or uninstalls the project for the current user. Nothing outside the chosen folder changes, except the
+settings file. The faster engines are downloaded and built only if you name them. Models, Unsloth and the system are never touched."""
+import argparse
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(HERE, "lib"))
+
+from launcher import config, core, engines, unsloth  # noqa: E402
+from launcher.name import COMMAND, NAME  # noqa: E402
+
+PARTS = ("bin/cli", "bin/llama-server", "lib/launcher", "patches", "build-llama",
+         "install", "README.md", "CREDITS.md", "LICENSE")
+RECORD = "installed.json"  # which files are ours. Only those are ever replaced or removed.
+MADE = ("bin/core", f"bin/{COMMAND}")  # links made here or by the router
+
+
+class Stop(Exception):
+    """What is wrong, and what to do."""
+
+
+def ask(question, suggestion):
+    try:
+        return input(f"{question} [{suggestion}]: ").strip() or suggestion
+    except EOFError:
+        raise Stop("no answer. Use the options instead, see --help") from None
+
+
+def full(path):
+    return os.path.abspath(os.path.expanduser(path))
+
+
+def record(folder):
+    """What an earlier installation wrote down, or None."""
+    try:
+        with open(os.path.join(folder, RECORD), encoding="utf-8") as file:
+            found = json.load(file)
+        files = found["files"]
+        safe = all(isinstance(f, str) and f and not os.path.isabs(f) and ".." not in f.split("/") for f in files)
+        if found["project"] != COMMAND or not safe:
+            raise ValueError
+    except FileNotFoundError:
+        return None
+    except (ValueError, KeyError, TypeError):
+        raise Stop(f"{os.path.join(folder, RECORD)} is damaged or belongs to something else. Nothing was changed") from None
+    return found
+
+
+def sources():
+    """Every file to install, relative to this folder."""
+    for part in PARTS:
+        path = os.path.join(HERE, part)
+        if os.path.isfile(path):
+            yield part
+        for root, folders, names in os.walk(path):
+            folders[:] = [f for f in folders if f != "__pycache__"]
+            for name in names:
+                yield os.path.relpath(os.path.join(root, name), HERE)
+
+
+def write_record(folder, **values):
+    path = os.path.join(folder, RECORD)
+    with open(path + ".new", "w", encoding="utf-8") as file:
+        json.dump({"project": COMMAND, **values}, file, indent=1)
+    os.replace(path + ".new", path)
+
+
+def install(folder, models, wanted):
+    if os.path.realpath(folder) == HERE:
+        raise Stop("the program is already in this folder. Choose another one")
+    before = record(folder)
+    if before is None and os.path.lexists(folder) and (not os.path.isdir(folder) or os.listdir(folder)):
+        raise Stop(f"{folder} is not empty. Choose a new or empty folder")
+    settings = config.read()  # stops here if the settings are damaged, before anything is written
+    known = {os.path.realpath(full(f)) for f in settings.get("model_folders", [])}
+    added = [m for m in dict.fromkeys(models) if os.path.realpath(m) not in known]
+    new_settings = not os.path.exists(full(config.PATH))
+
+    files = sorted(sources())
+    old = before["files"] if before else []
+    os.makedirs(folder, exist_ok=True)
+    write_record(folder, files=sorted({*files, *old}), made_settings=new_settings or bool(before and before["made_settings"]))
+    for name in files:
+        target = os.path.join(folder, name)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copyfile(os.path.join(HERE, name), target + ".new")
+        os.chmod(target + ".new", 0o755 if os.stat(os.path.join(HERE, name)).st_mode & stat.S_IXUSR else 0o644)
+        os.replace(target + ".new", target)
+    for name in set(old) - set(files):
+        remove(os.path.join(folder, name))
+    write_record(folder, files=files, made_settings=new_settings or bool(before and before["made_settings"]))
+    command = os.path.join(folder, "bin", COMMAND)
+    if not os.path.lexists(command):
+        os.symlink("cli", command)
+    if added or new_settings:
+        config.write(model_folders=[*settings.get("model_folders", []), *added])
+    core.link(os.path.join(folder, "bin"), core.patched()[0] or core.folder())
+    print(f"""
+{NAME} is {'updated' if before else 'installed'} in {folder}
+
+Connect it to Unsloth:
+  1. In Unsloth's settings, choose this as the custom llama.cpp folder:
+       {folder}/bin
+  2. Restart Unsloth, then load a model. A notification says which engine runs it.
+  3. If something is wrong, run: {folder}/bin/{COMMAND} doctor
+
+To uninstall, first clear that setting in Unsloth, then run: {folder}/install --uninstall""", flush=True)
+    if core.problem():
+        print("\nUnsloth's own llama.cpp was not found. Install Unsloth and let it download llama.cpp first.")
+    failed = [name for name in wanted if subprocess.run([command, "build", name]).returncode]
+    if failed:
+        raise Stop(f"\n{NAME} is installed, but not every engine: {', '.join(failed)}. Those models run on llama.cpp until you build it: {command} build {failed[0]}")
+
+
+def remove(path):
+    if os.path.lexists(path):
+        os.unlink(path)
+
+
+def uninstall(folder, yes):
+    found = record(folder)
+    if found is None:
+        raise Stop(f"{NAME} is not installed in {folder}")
+    try:
+        chosen = unsloth.llama_folder()
+    except OSError as error:
+        if os.path.exists(full(unsloth.DATABASE)):
+            print(f"{error}.")
+            if not yes and ask(f"Is {folder}/bin cleared in Unsloth's settings? No model loads if it is not. yes or no", "no") != "yes":
+                raise Stop("nothing was removed") from None
+        chosen = None
+    if chosen and os.path.realpath(chosen) == os.path.realpath(os.path.join(folder, "bin")):
+        raise Stop("Unsloth still uses this folder, and without it no model would load. In Unsloth's settings, clear the custom "
+                   "llama.cpp folder. Then run this again. Nothing was removed")
+    if not yes and ask(f"Remove {NAME} from {folder}? Models stay. yes or no", "no") != "yes":
+        raise Stop("nothing was removed")
+    for name in (*found["files"], *MADE):
+        remove(os.path.join(folder, name))
+    folders = {os.path.dirname(name) for name in (*found["files"], *MADE)}
+    for name in folders:
+        shutil.rmtree(os.path.join(folder, name, "__pycache__"), ignore_errors=True)
+    engines.remove(folder)
+    settings = full(config.PATH)
+    if found["made_settings"]:
+        remove(settings)  # it did not exist before
+        empty(os.path.dirname(settings))
+    elif os.path.exists(settings):
+        print(f"{settings} was there before {NAME} was installed here, so it stays.")
+    remove(os.path.join(folder, RECORD))
+    for name in sorted({*folders, "lib", ""}, key=len, reverse=True):
+        empty(os.path.join(folder, name))
+    print(f"{NAME} is uninstalled." + (f" {folder} holds files that are not part of it, so it stays." if os.path.isdir(folder) else ""))
+
+
+def empty(folder):
+    """Remove a folder if nothing is left in it."""
+    try:
+        os.rmdir(folder)
+    except OSError:
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="install", description=__doc__)
+    parser.add_argument("--folder", help="where to install")
+    parser.add_argument("--models", action="append", help="a folder with models. Can be given more than once")
+    parser.add_argument("--engines", help="faster engines to download and build: qwen4, nemochonk, muse, separated by commas, or all")
+    parser.add_argument("--yes", action="store_true", help="ask nothing and use the suggestions")
+    parser.add_argument("--uninstall", action="store_true")
+    options = parser.parse_args()
+    if os.geteuid() == 0:
+        raise Stop("run this as yourself, not with sudo")
+    if options.uninstall:
+        installed_here = os.path.exists(os.path.join(HERE, RECORD))
+        if not options.folder and not installed_here:
+            raise Stop("say which one with --folder")
+        return uninstall(full(options.folder or HERE), options.yes)
+    folder = options.folder or f"~/.local/share/{COMMAND}"
+    if not options.folder and not options.yes:
+        folder = ask(f"Install {NAME} in", folder)
+    if options.models is not None:
+        models = [full(m) for m in options.models]
+    else:
+        models = found_models(options.yes)
+    for path in models:
+        if not os.path.isdir(path):
+            raise Stop(f"there is no folder {path}")
+    names = options.engines
+    if names is None:
+        names = "none" if options.yes or options.folder and options.models is not None else ask("Faster engines to download and build now: qwen4, nemochonk, muse, all or none", "none")
+    wanted = {"all": list(engines.SETTINGS), "none": []}.get(names, names.replace(",", " ").split())
+    if set(wanted) - set(engines.SETTINGS):
+        raise Stop(f"there is no engine {', '.join(sorted(set(wanted) - set(engines.SETTINGS)))}. Known are {', '.join(engines.SETTINGS)}")
+    return install(full(folder), models, wanted)
+
+
+def found_models(yes):
+    try:
+        found = unsloth.model_folders()
+    except OSError:
+        found = []
+    if yes:
+        return found
+    print("Models in the Hugging Face cache are always found.")
+    if found:
+        print("Unsloth also uses:\n" + "\n".join(f"  {f}" for f in found))
+        answer = ask("Folder with models. Enter keeps these, none adds nothing", "these")
+    else:
+        answer = ask("Another folder with models", "none")
+    return found if answer == "these" else [] if answer == "none" else [full(answer)]
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Stop, OSError, ValueError) as error:
+        sys.exit(f"{error}.")
+    except KeyboardInterrupt:
+        sys.exit("\nStopped.")

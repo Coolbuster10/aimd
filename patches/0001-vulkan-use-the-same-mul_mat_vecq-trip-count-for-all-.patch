@@ -1,0 +1,49 @@
+From a86d4bd746cbbe80ceef993655a898c1a8a7beb1 Mon Sep 17 00:00:00 2001
+From: Mustafa Camurcu <mustafacamurcu@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 14:30:40 -0800
+Subject: [PATCH 1/5] vulkan: use the same mul_mat_vecq trip count for all
+ invocations
+
+Invocations of one subgroup could get different trip counts when k is
+not a multiple of the column stride, and then run different unrolled
+paths one after the other. Run the full iterations uniformly and handle
+the partial last iteration with a single bounds check.
+
+Assisted-by: Claude Opus 5.5
+(cherry picked from commit ff405928ba0853718f1f129b58da70dfce5d40f4)
+---
+ ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
+index 27e4f40..22aaef0 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
+@@ -116,10 +116,8 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     }
+ 
+     const uint col_stride = K_PER_ITER * BLOCK_SIZE;
++    // same trip count for all invocations, so the subgroup does not split between the unrolled paths
+     uint num_iters = p.ncols / col_stride;
+-    if (num_iters * col_stride + K_PER_ITER * tid < p.ncols) {
+-        num_iters++;
+-    }
+ 
+     const uint b_qs_idx = tid % (32 / K_PER_ITER);
+     uint col = tid * K_PER_ITER;
+@@ -144,6 +142,12 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+ 
+     if (num_iters > 0) {
+         iter(temp, first_row, num_rows, col, b_qs_idx);
++        col += col_stride;
++    }
++
++    // partial last iteration
++    if (col < p.ncols) {
++        iter(temp, first_row, num_rows, col, b_qs_idx);
+     }
+ 
+     reduce_result(temp, d_offset, first_row, num_rows, tid);
+-- 
+2.98.0
+

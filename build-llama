@@ -1,0 +1,35 @@
+#!/bin/sh
+# Builds the patched llama.cpp: the public MIT version named in patches/base plus the patches next to it.
+# usage: build-llama FOLDER [SOURCE]   SOURCE: a git address or folder to take llama.cpp from, instead of GitHub
+# Needs git, cmake, ninja, a C++ compiler, glslc and the Vulkan and SPIR-V headers. Downloads about 45 MB. FOLDER must not exist yet.
+set -eu
+[ $# -ge 1 ] || { sed -n 's/^# //p' "$0"; exit 2; }
+here=$(dirname "$(realpath "$0")")
+target=$(realpath -m "$1")
+source=${2:-https://github.com/ggml-org/llama.cpp}
+{ read -r commit; read -r number; } < "$here/patches/base"
+[ ! -e "$target" ] || { echo "$target already exists. Choose a new folder, so that you can go back to the old build." >&2; exit 1; }
+for tool in git cmake ninja glslc c++; do
+    command -v $tool > /dev/null || { echo "$tool is missing. Install it with your package manager." >&2; exit 1; }
+done
+mkdir -p "$(dirname "$target")"
+work=$(mktemp -d "$(dirname "$target")/.build-llama.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' INT TERM HUP
+
+git init -q "$work/source"
+cd "$work/source"
+git fetch -q --depth 1 "$source" "$commit"
+git checkout -q FETCH_HEAD
+git -c user.name=build -c user.email=build@localhost -c commit.gpgsign=false am -q "$here"/patches/*.patch
+
+# Unsloth reads the build number to decide what a server can do.
+cmake -B "$work/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=ON -DCMAKE_BUILD_RPATH_USE_ORIGIN=ON \
+    -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_NUMBER="$number" > /dev/null
+nice cmake --build "$work/build" --target llama-server
+mkdir "$work/done"
+cp -a "$work/build/bin/llama-server" "$work/build/bin/"*.so* LICENSE "$work/done/"
+echo "$commit plus $(ls "$here"/patches/*.patch | wc -l) patches" > "$work/done/COMMIT"
+"$work/done/llama-server" --version
+mv "$work/done" "$target"
+echo "Built in $target"

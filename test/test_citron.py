@@ -1,0 +1,385 @@
+"""Which launches go to Citron, and what happens when it fails. The engines are stand-ins; the launches are Unsloth's."""
+import json
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+from launcher.name import COMMAND, NAME
+
+SETTINGS = f".config/{COMMAND}/config.json"
+
+from launcher import citron, gguf
+
+with open(os.path.join(ROOT, "test", "launches-qwen4.json"), encoding="utf-8") as file:
+    LAUNCHES = json.load(file)
+
+# Runs the router with a made-up graphics card and amount of free memory.
+DRIVER = """import os, sys
+sys.path.insert(0, sys.argv[1])
+from launcher import child, citron, gpu, router, turn
+turn.PROC = sys.argv[2]  # what else runs on this laptop does not matter here
+gpu.DRM = sys.argv[2]
+citron.available = lambda: int(os.environ["FREE"])
+child.FREE_WITHIN = float(os.environ.get("FREE_WITHIN", "0.5"))
+router.main(sys.argv[4:], sys.argv[3])
+"""
+CORE = """#!/usr/bin/python3 -I
+import json, os, sys
+print(json.dumps({"core": sys.argv[1:], "pid": os.getpid()}))
+"""
+ENGINE = """#!/usr/bin/python3 -I
+import http.server, json, os, sys, threading, time
+args = sys.argv[1:]
+print(json.dumps({"citron": args, "pid": os.getpid(), "libraries": os.environ.get("LD_LIBRARY_PATH")}), flush=True)
+card = os.environ["CARD"]
+if "leak" in os.environ["DO"]:
+    open(card, "w").write(str(9 << 30))
+if "fail" in os.environ["DO"]:
+    sys.exit(3)
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
+    def log_message(self, *_): pass
+server = http.server.HTTPServer(("127.0.0.1", int(args[args.index("--listen") + 1].rpartition(":")[2])), Handler)
+if "crash" in os.environ["DO"]:
+    threading.Timer(1, lambda: os.kill(os.getpid(), 11)).start()
+server.serve_forever()
+"""
+
+
+def write_model(path, architecture="qwen4exp", dimensions=citron.DIMENSIONS, kind=8, tensor="w", size=0):
+    def string(text):
+        return struct.pack("<Q", len(text)) + text.encode()
+
+    values = {"general.architecture": architecture, **{f"{architecture}.{k}": v for k, v in dimensions.items()}}
+    with open(path, "wb") as file:
+        file.write(b"GGUF" + struct.pack("<IQQ", 3, 1, len(values)))
+        for key, value in values.items():
+            form = {str: 8, int: 4, float: 6}[type(value)]
+            file.write(string(key) + struct.pack("<I", form))
+            file.write(string(value) if form == 8 else struct.pack("<I" if form == 4 else "<f", value))
+        file.write(string(tensor) + struct.pack("<IQIQ", 1, 4, kind, 0) + bytes(64))
+    if size:
+        os.truncate(path, size)  # sparse, takes no space
+
+
+class Options(unittest.TestCase):
+    def test_unsloths_launches(self):
+        refused = {}
+        for args in LAUNCHES:
+            try:
+                citron.options(args)
+            except citron.No as no:
+                refused[str(no)] = args
+        self.assertEqual(sorted(refused), ["it does not know the option --chat-template-file",
+                                           "it does not know the option --reasoning-budget"])
+
+    def test_the_owners_launches_with_auto_context(self):
+        """23 December: both came from Unsloth's Auto. Citron can honour every option, only the memory estimate said no."""
+        swift, gsq = (citron.options(args) for args in LAUNCHES[-2:])
+        self.assertEqual((swift["--ctx-size"], gsq["--ctx-size"]), ("139264", "142336"))
+        self.assertNotIn("--fit-ctx", {**swift, **gsq})
+        self.assertNotIn("--mmproj", swift)  # Swift's folder had no image file
+        self.assertIn("--mmproj", gsq)
+
+    def test_every_ignored_option_says_why(self):
+        for option, (_, reason) in citron.SAFE_TO_IGNORE.items():
+            self.assertTrue(option.startswith("--") and len(reason) > 5, option)
+
+    def test_anything_unknown_or_impossible_is_refused(self):
+        for extra in (["--lora", "x"], ["--embedding"], ["--device", "none"], ["-ngl", "0"], ["--reasoning", "off"], ["--grammar", "x"],
+                      ["--chat-template-kwargs", '{"preserve_thinking": false}'], ["--chat-template-kwargs", "{"], ["--parallel"],
+                      ["--jinja=1"], ["stray"], ["--port"]):
+            with self.assertRaises(citron.No, msg=extra):
+                citron.options(["-m", "x.gguf", *extra])
+
+    def test_the_last_value_wins(self):
+        self.assertEqual(citron.options(["-c", "1", "--ctx-size=2", "-c", "3"])["--ctx-size"], "3")
+
+
+class Model(unittest.TestCase):
+    def setUp(self):
+        self.path = os.path.join(tempfile.mkdtemp(), "m.gguf")
+        self.addCleanup(shutil.rmtree, os.path.dirname(self.path))
+
+    def why(self, **changes):
+        write_model(self.path, **changes)
+        try:
+            citron.check_model(self.path)
+        except citron.No as no:
+            return str(no)
+        return None
+
+    def test_only_the_known_shape_is_taken(self):
+        self.assertIsNone(self.why())
+        self.assertIn("not qwen35", self.why(architecture="qwen35"))
+        self.assertIn("block_count is 49", self.why(dimensions={**citron.DIMENSIONS, "block_count": 49}))
+        self.assertIn("new_part is 1", self.why(dimensions={**citron.DIMENSIONS, "new_part": 1}))
+        self.assertIn("is None", self.why(dimensions={}))
+        self.assertIn("Q4_0", self.why(kind=2))
+
+
+class Memory(unittest.TestCase):
+    """Real file sizes and the most memory Citron took, in MiB (23 and 24 December, Radeon 880M)."""
+    FILES = [14818, 525, 861]
+    MEASURED = {32000: 16818, 65536: 16413, 131072: 18024, 142336: 19218}
+
+    def setUp(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        self.files = [os.path.join(folder, str(size)) for size in self.FILES]
+        for path, size in zip(self.files, self.FILES):
+            with open(path, "w"):
+                os.truncate(path, size << 20)  # sparse, takes no space
+        self.addCleanup(setattr, citron, "available", citron.available)
+
+    def fits(self, free, context):
+        citron.available = lambda: free << 20
+        try:
+            citron.check_memory(self.files, context, "")
+        except citron.No:
+            return False
+        return True
+
+    def test_four_gib_stay_free_at_every_measured_size(self):
+        for context, most in self.MEASURED.items():
+            self.assertFalse(self.fits(most + 4095, context), context)
+            self.assertTrue(self.fits(most + 4096 + 2048, context), context)
+
+    def test_the_owners_auto_size_fits(self):
+        self.assertTrue(self.fits(24560, 142336))  # what was free when it went to llama.cpp
+
+
+class Launch(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.home)
+        for name, text in ((".unsloth/llama.cpp/build/bin/llama-server", CORE), ("citron/bin/citron", ENGINE)):
+            path = os.path.join(self.home, name)
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w") as file:
+                file.write(text)
+            os.chmod(path, 0o755)
+        self.shown = os.path.join(self.home, "shown")  # what a stand-in for notify-send was asked to show
+        os.makedirs(os.path.join(self.home, "tools"))
+        with open(os.path.join(self.home, "tools/notify-send"), "w") as file:
+            file.write(f"#!/bin/sh\necho \"$@\" >> '{self.shown}'\n")
+        os.chmod(file.name, 0o755)
+        self.card = os.path.join(self.home, "drm/card1/device")
+        os.makedirs(self.card)
+        for name, text in (("vendor", "0x1002"), ("device", "0x150e"), ("mem_info_vram_used", "0"), ("mem_info_gtt_used", "1000")):
+            with open(os.path.join(self.card, name), "w") as file:
+                file.write(text)
+        self.model = os.path.join(self.home, "q-00001-of-00002.gguf")
+        write_model(self.model)
+        write_model(self.model.replace("00001-", "00002-"), dimensions={}, tensor="per_layer_token_embd.weight", size=5 << 30)
+        self.drafter = os.path.join(self.home, "drafter.gguf")
+        write_model(self.drafter, architecture="dflash", dimensions={})
+        self.settings(citron="~/citron", drafter="~/drafter.gguf")
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            self.port = free.getsockname()[1]
+        self.args = ["-m", self.model, "--port", str(self.port), "-c", "32000", "--parallel", "4", "--spec-type", "none",
+                     "--alias", "my model"]
+
+    def settings(self, **values):
+        os.makedirs(os.path.join(self.home, os.path.dirname(SETTINGS)), exist_ok=True)
+        with open(os.path.join(self.home, SETTINGS), "w") as file:
+            json.dump(values, file)
+
+    def start(self, args=None, do="", free=24 << 30, **env):
+        process = subprocess.Popen(
+            [sys.executable, "-c", DRIVER, os.path.join(ROOT, "lib"), os.path.join(self.home, "drm"), self.home, *(args or self.args)],
+            env={**os.environ, "HOME": self.home, "XDG_RUNTIME_DIR": self.home, "PATH": os.path.join(self.home, "tools"), "FREE": str(free), "DO": do, "CARD": os.path.join(self.card, "mem_info_gtt_used"), **env},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        return process
+
+    def finish(self, process):
+        out, err = process.communicate(timeout=20)
+        return [json.loads(line) for line in out.splitlines()], err, process.returncode
+
+    def wait_until_ready(self):
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 1).close()
+                time.sleep(0.3)  # the router asks every tenth of a second
+                return
+            except OSError:
+                time.sleep(0.05)
+        self.fail("not ready")
+
+    def gone(self, pid):
+        for _ in range(100):
+            try:
+                with open(f"/proc/{pid}/stat") as file:
+                    if file.read().rpartition(")")[2].split()[0] == "Z":
+                        return True
+            except (FileNotFoundError, ProcessLookupError):  # gone before or while reading
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_citron_gets_what_it_needs_and_stops_when_told(self):
+        process = self.start(LD_LIBRARY_PATH="/leaked")
+        self.wait_until_ready()
+        process.terminate()
+        (engine,), err, status = self.finish(process)
+        self.assertEqual(engine["citron"], ["--listen", f"127.0.0.1:{self.port}", "--model", self.model, "--context-size", "32000",
+                                            "--cache-ram", "1024", "--model-id", "my model", "--draft", self.drafter])
+        self.assertIsNone(engine["libraries"])
+        self.assertIn(f"Citron, drafter drafter.gguf from the {NAME} settings, context 32000 (Unsloth's Auto), no pictures: no image file", err)
+        self.assertEqual(self.notifications(), "")
+        self.assertEqual(status, 0)
+        self.assertTrue(self.gone(engine["pid"]))
+
+    def notifications(self):
+        if not os.path.exists(self.shown):
+            return ""
+        with open(self.shown) as file:
+            return file.read()
+
+    def test_too_little_memory_is_never_silent(self):
+        """The owner's case: Unsloth's Auto asked for 142336 tokens and nothing on the screen said llama.cpp had taken over."""
+        (core,), err, _ = self.finish(self.start([*self.args, "-c", "142336"], free=6 << 30))
+        self.assertIn("core", core)
+        self.assertIn("a context of 142336 tokens (Unsloth's Auto) would leave", err)
+        self.assertIn("The largest context that fits now is", err)
+        self.assertIn("-- my model runs on slower llama.cpp: a context of 142336 tokens", self.notifications())
+
+    def test_the_largest_context_named_really_fits(self):
+        free = 6 << 30
+        for asked in ("142336", "1048576"):
+            _, err, _ = self.finish(self.start([*self.args, "-c", asked], free=free))
+            largest = int(err.split("fits now is ")[1].split(".")[0].split(";")[0])
+            citron.available, real = (lambda: free), citron.available
+            self.addCleanup(setattr, citron, "available", real)
+            files = [self.model, self.drafter]
+            citron.check_memory(files, largest, "")
+            with self.assertRaises(citron.No):
+                citron.check_memory(files, largest + 1024, "")
+
+    def test_a_size_set_in_unsloth_is_told_from_auto(self):
+        _, err, _ = self.finish(self.start([*self.args, "-c", "142336", "--fit-ctx", "142336"], free=6 << 30))
+        self.assertIn("(set in Unsloth)", err)
+
+    def test_pictures_need_the_image_file(self):
+        image = os.path.join(self.home, "mmproj.gguf")
+        write_model(image, architecture="clip", dimensions={})
+        process = self.start([*self.args, "--mmproj", image])
+        self.wait_until_ready()
+        process.terminate()
+        (engine,), err, _ = self.finish(process)
+        self.assertEqual(engine["citron"][engine["citron"].index("--mmproj") + 1], image)
+        self.assertIn("pictures work", err)
+
+    def test_drafting_off_stays_off(self):
+        process = self.start([a for a in self.args if a not in ("--spec-type", "none")])
+        self.wait_until_ready()
+        process.terminate()
+        (engine,), err, _ = self.finish(process)
+        self.assertNotIn("--draft", engine["citron"])
+        self.assertIn("drafting is off in Unsloth", err)
+
+    def test_unsloths_drafter_is_used_when_the_owner_named_none(self):
+        self.settings(citron="~/citron")
+        process = self.start([*self.args, "--model-draft", self.drafter])
+        self.wait_until_ready()
+        process.terminate()
+        (engine,), err, _ = self.finish(process)
+        self.assertEqual(engine["citron"][-2:], ["--draft", self.drafter])
+        self.assertIn("from Unsloth", err)
+
+    def test_a_failure_before_ready_starts_core_with_the_original_arguments(self):
+        process = self.start(do="fail")
+        (engine, core), err, status = self.finish(process)
+        self.assertEqual(core["core"], [*self.args, "--lazy-mode", "on"])
+        self.assertEqual((core["pid"], status), (process.pid, 0))
+        self.assertTrue(self.gone(engine["pid"]))
+        self.assertIn("Citron failed before it was ready (exit code 3) and its memory is free again", err)
+        self.assertIn("5.0 GiB lookup table stays on disk", err)
+        shown = self.notifications()
+        self.assertIn("-- my model runs on slower llama.cpp: Citron failed before it was ready", shown)
+        self.assertNotIn("runs on Citron", shown)
+
+    def test_no_second_model_on_top_of_memory_that_is_still_in_use(self):
+        (engine,), err, status = self.finish(self.start(do="fail leak"))
+        self.assertIn("citron", engine)
+        self.assertIn("9.0 GiB of GPU memory is still in use", err)
+        self.assertEqual(status, 1)
+
+    def test_told_to_stop_while_waiting_for_the_memory(self):
+        process = self.start(do="fail leak", FREE_WITHIN="5")
+        engine = json.loads(process.stdout.readline())
+        self.assertTrue(self.gone(engine["pid"]))
+        time.sleep(0.3)
+        process.terminate()
+        time.sleep(0.2)
+        with open(os.path.join(self.card, "mem_info_gtt_used"), "w") as file:
+            file.write("1000")
+        rest, _, status = self.finish(process)
+        self.assertEqual((rest, status), ([], 0))
+
+    def test_a_crash_while_serving_ends_the_router_and_starts_nothing(self):
+        (engine,), err, status = self.finish(self.start(do="crash"))
+        self.assertIn("ended while it was serving, stopped by SIGSEGV", err)
+        self.assertNotEqual(status, 0)
+
+    def test_the_engine_does_not_outlive_a_killed_router(self):
+        process = self.start()
+        engine = json.loads(process.stdout.readline())
+        self.wait_until_ready()
+        process.send_signal(signal.SIGKILL)
+        self.finish(process)
+        self.assertTrue(self.gone(engine["pid"]))
+
+    def test_a_dense_qwen4_never_reaches_citron(self):
+        """Qwen4 27B is not out yet, so its header is a guess: another name, or the 35B's name without experts."""
+        dense = {k: v for k, v in citron.DIMENSIONS.items() if not k.startswith("expert")}
+        shapes = {
+            "its own name": ("qwen4", {**dense, "block_count": 64, "embedding_length": 5120}),
+            "the shared name": (citron.ARCHITECTURE, {**dense, "block_count": 64, "embedding_length": 5120}),
+            "the shared name, like the 35B in all but the experts": (citron.ARCHITECTURE, dense),
+            "the shared name, zero experts": (citron.ARCHITECTURE, {**citron.DIMENSIONS, "expert_count": 0, "expert_used_count": 0}),
+        }
+        model = os.path.join(self.home, "Qwen4-27B.gguf")
+        for name, (architecture, dimensions) in shapes.items():
+            write_model(model, architecture=architecture, dimensions=dimensions)
+            for extra in ([], ["--model-draft", self.drafter, "--spec-type", "draft-dflash"]):
+                with self.subTest(name, drafter=bool(extra)):
+                    args = [model if a == self.model else a for a in self.args] + extra
+                    started, err, _ = self.finish(self.start(args))
+                    self.assertEqual([list(line)[0] for line in started], ["core"])  # Citron was not even tried
+                    self.assertEqual(started[0]["core"], args)
+                    self.assertIn(f"{NAME} Core (llama.cpp), {'drafter drafter.gguf' if extra else 'no drafter'}; not Citron:", err)
+        self.assertEqual(self.notifications(), "")  # llama.cpp is the right engine here, not a fallback
+
+    def test_reasons_for_core(self):
+        for change, reason in (({"free": 5 << 30}, "4 must stay free"), ({"LLAMA_ARG_N_GPU_LAYERS": "1"}, "LLAMA_ARG_N_GPU_LAYERS"),
+                               ({"args": [*self.args, "--lora", "x"]}, "--lora")):
+            (core,), err, _ = self.finish(self.start(**change))
+            self.assertIn("core", core)
+            self.assertIn(reason, err)
+        with open(os.path.join(self.card, "device"), "w") as file:
+            file.write("0x744c")
+        self.assertIn("not tested on this GPU", self.finish(self.start())[1])
+        self.settings(citron="~/nowhere")
+        self.assertIn("missing or cannot be run", self.finish(self.start())[1])
+        with open(os.path.join(self.home, SETTINGS), "w") as file:
+            file.write("{")
+        (core,), err, _ = self.finish(self.start())
+        self.assertIn("core", core)
+        self.assertIn("config.json", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

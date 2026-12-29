@@ -1,0 +1,34 @@
+From 721298ddf0fc9950e5b7a89ed6ed7bd929250dbb Mon Sep 17 00:00:00 2001
+From: Coolbuster10 <75755787+Coolbuster10@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 15:56:52 +0300
+Subject: [PATCH 5/5] vulkan: keep the MoE gate and up projections separate for
+ IQ2, IQ3 and IQ4_NL on AMD
+
+The fusion is skipped when the plain mat-vec would use MMVQ. Those types counted as MMVQ
+until they got real MMVQ shaders that a single token does not use, so the fusion switched on.
+On a Radeon 880M it is slower: iq3_s 2.18 instead of 1.63 ms, iq2_s 1.03 instead of 0.67 ms per token.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 88bb037..732e63f 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -10708,6 +10708,11 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
+             ggml_vk_should_use_mmvq(ctx->device, (uint32_t)a->ne[1], 1, (uint32_t)a->ne[0], a->type)) {
+             return false;
+         }
++        // It is also slower for these types on AMD, where a single token uses the dequant shader (measured on a Radeon 880M).
++        if (ctx->device->vendor_id == VK_VENDOR_ID_AMD && a->ne[0] >= 2048 &&
++            (is_iq2_or_iq3(a->type) || a->type == GGML_TYPE_IQ4_NL)) {
++            return false;
++        }
+         // Fused gate+up was slower for dense FFNs with n_ff > n_embd.
+         // Both projections use the same shader and must match in weight type, shape and scale layout.
+         return (mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2]->ne[1] <= VK_MOE_GATE_UP_MAX_TOKENS : mm->src[0]->ne[1] <= mm->src[0]->ne[0]) &&
+-- 
+2.98.0
+

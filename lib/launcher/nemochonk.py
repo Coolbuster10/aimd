@@ -1,0 +1,267 @@
+"""NemoChonk Nano 95B in IQ2_XXS, the one model that runs although it does not fit on the GPU.
+
+Some of its expert layers stay on the CPU's side, mapped from the file, so Linux can drop them and read them again when memory
+gets short. The router watches the memory and stops the model before the laptop runs out. Measured in bench/nemochonk-2026-12-25.md.
+"""
+import contextlib
+import glob
+import json
+import os
+import re
+import time
+
+from . import citron, config, gguf, gpu
+from .name import COMMAND
+
+ARCHITECTURE = "nemochonk"
+EMBEDDING = "token_embd.weight"  # always on the CPU's side
+EXPERTS = re.compile(r"blk\.(\d+)\.ffn_\w+_exps\.weight")
+PIECE = 8 << 20
+PAGE = 4096
+PART = 256 << 20
+AHEAD = 1 << 30
+SLOW = 5000  # pages a second, one at a time. A good start has under 500.
+NOT_THERE = bytes(range(128))  # the highest bit of a page's entry says whether it is in memory
+SIZE = 28141301344  # exactly this file. The larger ones need other settings.
+SPARE = 2 << 30  # should stay available. With less, more layers go to the CPU's side, which Linux can drop.
+DRAFTED = 1  # tokens at a time
+OLD_PROMPTS = 1024  # MiB. The server would keep up to 8 GiB of them.
+WARN = 3 << 29  # 1.5 GiB. With less available memory than this the owner is asked to close apps.
+LEAST = 1 << 30  # And with less than this the model is stopped.
+WORKING = 5 << 28  # 1.25 GiB for compute and upload buffers
+CONTEXT = 65536  # unless the owner chose another size. Measured up to this one
+PER_TOKEN = 10 << 10  # of context
+MARGIN = 256 << 20  # the desktop's share of the GPU changes all the time
+MEMORY = "/sys/class/drm/card*/device/mem_info_{}_total"
+
+# Drafts text that was in the chat before. Editing a file is a third faster, a new story 2% slower.
+NGRAM = ["--spec-type", "ngram-mod", "--spec-ngram-mod-n-match", "24", "--spec-ngram-mod-n-min", "48", "--spec-ngram-mod-n-max", "64"]
+PHOTOS = {"-mm", "--mmproj"}
+
+# An engine made for this model, which keeps all of it on the GPU. It is a third faster, but Linux cannot drop any of its memory,
+# so it only starts when there is enough. Otherwise the owner is told why. llama.cpp runs the model if the owner chose that.
+ENGINE = "NemoChonk engine"
+ENGINE_SIZE = 25354 << 20  # on the GPU, without the context, with drafting. Exact
+ENGINE_PER_TOKEN = 5280  # of context, exact
+ENGINE_ITSELF = 300 << 20  # the program, and what the kernel needs to manage so much GPU memory: 181 MiB while loading, then 100 more
+ENGINE_CONTEXTS = (65536, 49152, 32768)  # the largest that fits, unless the owner chose a smaller one
+EFFORTS = ("low", "high", "max")
+ENGINE_SPARE = LEAST + (128 << 20)  # its memory does not grow, so this much stays available
+ENGINE_WARN = LEAST + (64 << 20)
+DRAFTING = {"-md", "--model-draft", "--spec-draft-model", "--spec-type", "--spec-draft-n-max", "--spec-draft-n-min", "--spec-draft-device",
+            "--spec-draft-n-ubatch", "--spec-draft-sampling", "--spec-draft-ngl", "-ngld"}
+
+
+class No(Exception):
+    """Why the model cannot be started."""
+
+
+def drafter_beside(files):
+    """The drafter in the model's folder, or None. Unsloth does not pass it on by itself."""
+    found = sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(files[0])), "mtp-*.gguf")))
+    return found[0] if found else None
+
+
+def is_it(files):
+    try:
+        return (len(files) == 1 and os.path.getsize(files[0]) == SIZE
+                and gguf.Header(files[0], tensors=False).metadata.get("general.architecture") == ARCHITECTURE)
+    except (OSError, gguf.BadModel):
+        return False
+
+
+def without(args, options, flags=()):
+    """The arguments without these options and their values."""
+    kept, skip = [], False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in options:
+            skip = True
+        elif arg not in flags and arg.partition("=")[0] not in options:
+            kept.append(arg)
+    return kept
+
+
+def expert_layers(header):
+    """[(layer, bytes of its experts)] in order."""
+    sizes = {}
+    for name in header.names():
+        match = EXPERTS.fullmatch(name)
+        if match:
+            sizes[int(match[1])] = sizes.get(int(match[1]), 0) + header.tensor_size(name)
+    return sorted(sizes.items())
+
+
+def gpu_limit():
+    """What the GPU may use, its own memory and the shared RAM together."""
+    total = 0
+    for kind in ("vram", "gtt"):
+        for path in glob.glob(MEMORY.format(kind)):
+            with open(path, encoding="ascii") as file:
+                total += int(file.read())
+    return total
+
+
+def layers_on_cpu(path, context, extra, room):
+    """(expert layers on the CPU, value for --n-cpu-moe): the fewest that fit in this much GPU memory."""
+    header = gguf.Header(path)
+    experts = expert_layers(header)
+    need = SIZE - header.tensor_size(EMBEDDING) + WORKING + PER_TOKEN * context + extra
+    if need <= room:
+        return 0, 0
+    for count, (layer, size) in enumerate(experts, 1):
+        need -= size
+        if need <= room:
+            return count, layer + 1
+    raise No(f"it needs at least {need / 2**30:.1f} GiB of memory for the GPU, and {max(room, 0) / 2**30:.1f} GiB can be used. "
+             "Close other apps and models, or choose a smaller context")
+
+
+def major_faults(pid):
+    """How often this process had to wait for the disk because a page of the file was not in memory."""
+    with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as file:
+        return int(file.read().rpartition(")")[2].split()[9])
+
+
+def mapped(pid, path):
+    """How many pages of each PART of the file this process has in memory. Linux shows that to the parent."""
+    counts = {}
+    with open(f"/proc/{pid}/maps", encoding="utf-8") as maps, open(f"/proc/{pid}/pagemap", "rb", buffering=0) as pages:
+        for line in maps:
+            area, _, first, _, _, *name = line.rstrip("\n").split(maxsplit=5)
+            if name != [path]:
+                continue
+            start, end = (int(number, 16) for number in area.split("-"))
+            offset = int(first, 16)
+            while start < end:
+                part = offset // PART
+                size = min((part + 1) * PART - offset, end - start)
+                entries = os.pread(pages.fileno(), size // PAGE * 8, start // PAGE * 8)
+                counts[part] = counts.get(part, 0) + len(entries[7::8].translate(None, NOT_THERE))
+                start, offset = start + size, offset + size
+    return counts
+
+
+def read(file, start, end):
+    """Into the page cache, in large pieces."""
+    buffer = memoryview(bytearray(PIECE))
+    while start < end and (got := os.preadv(file.fileno(), [buffer[:end - start]], start)):
+        start += got
+
+
+def help_loading(path, count, pid, ready):
+    """Steps in when the server reads the file 4 KiB at a time, and reads the CPU's part once more when it is ready.
+
+    The server maps the file, has Linux read all of it, and then copies the GPU's part, whose beginning has been dropped again by
+    then. Usually it comes back quickly. In one of six starts Linux stopped reading ahead, and loading took 3 minutes instead of 35
+    seconds. The part whose pages increase is where the server is, so the next ones are read before it gets there.
+    """
+    with contextlib.suppress(OSError), open(path, "rb", buffering=0) as file:  # the server may end at any time
+        faults = major_faults(pid)
+        while not ready.wait(1):
+            before, faults = faults, major_faults(pid)
+            if faults - before < SLOW:
+                continue
+            old = mapped(pid, path)
+            time.sleep(0.3)
+            grown = {part: pages - old.get(part, 0) for part, pages in mapped(pid, path).items()}
+            here = max(grown, key=grown.get, default=0) * PART
+            read(file, here, here + AHEAD)
+        header = gguf.Header(path)
+        on_cpu = {layer for layer, _ in expert_layers(header)[:count]}
+        for name in sorted(header.names(), key=header.start):
+            expert = EXPERTS.fullmatch(name)
+            if name == EMBEDDING or expert and int(expert[1]) in on_cpu:
+                read(file, header.start(name), header.start(name) + header.tensor_size(name))
+
+
+def context(asked, chosen):
+    """The context to use. Unsloth's automatic size is made for models that fit: here it was 443,648 tokens, and the memory ran out.
+
+    It names --fit-ctx only for a size that the owner chose.
+    """
+    return asked if chosen and asked > 0 else CONTEXT
+
+
+def engine():
+    """The program, or No."""
+    folder = config.path("nemochonk_engine")
+    if not folder:
+        raise No("it is not installed")
+    if not config.read().get("nemochonk_engine_on", True):
+        raise No(f"it is switched off ({COMMAND} engine on)")
+    path = os.path.join(folder, "bin", "nemochonk")
+    if not os.access(path, os.X_OK):
+        raise No(f"{path} is missing or cannot be run")
+    return path
+
+
+def effort(args):
+    """How much to think unless a request says it, or None. That is all this model's chat template can be told."""
+    level = None
+    for number, arg in enumerate(args):
+        option, equals, value = arg.partition("=")
+        if option != "--chat-template-kwargs":
+            continue
+        try:
+            told = json.loads(value if equals else args[number + 1])
+        except (ValueError, IndexError):
+            told = None
+        if not isinstance(told, dict):
+            raise No("the options for the chat template cannot be read")
+        level = told.pop("reasoning_effort", level)
+        if level not in (None, *EFFORTS) or told.keys() - {"preserve_thinking", "enable_thinking"}:
+            raise No("it does not know these options for the chat template")
+    return level
+
+
+def engine_command(args, size, photos, drafter, ngram=True):
+    """(command, port, what to log) if the special engine can take this launch, else No."""
+    line = [engine()]
+    if photos:
+        raise No("it cannot see photos")
+    if drafter:
+        raise No("it has no drafter")
+    try:
+        level = effort(args)
+        given = citron.options(without(args, {"--chat-template-kwargs", *DRAFTING, *NGRAM[2::2]}, {"--spec-default"}))
+        port = int(given.get("--port", 8080))
+    except (citron.No, ValueError) as error:
+        raise No(str(error)) from None
+    if not any(card.kind in citron.GPUS for card in gpu.cards()):
+        raise No("it was not tested on this GPU")
+    asked = size
+    memory, room = citron.available() - ENGINE_ITSELF - ENGINE_SPARE, gpu_limit() - gpu.used() - MARGIN
+    most = (min(memory, room) - ENGINE_SIZE) // ENGINE_PER_TOKEN
+    size = next((n for n in (asked, *ENGINE_CONTEXTS) if n <= min(asked, most)), None)
+    if size is None:
+        missing = ENGINE_SIZE + ENGINE_PER_TOKEN * min(asked, ENGINE_CONTEXTS[-1]) - min(memory, room)
+        raise No(f"{missing / 2**30:.2f} GiB of {'memory' if memory < room else 'graphics memory'} is missing. Close some apps, then load the model again")
+    line += ["--listen", f"{given.get('--host', '127.0.0.1')}:{port}", "--model", given["--model"], "--context-size", str(size)]
+    for option, value in (("--model-id", given.get("--alias")), ("--api-key-file", given.get("--api-key-file")),
+                          ("--reasoning", level)):
+        if value:
+            line += [option, value]
+    if ngram:
+        line.append("--draft")
+    context = f"context {size}" + (f" because {asked} does not fit" if size < asked else "")
+    return line, port, f"{context}, all layers on the GPU, no drafter{', only repeated text is drafted' if ngram else ''}, photos are off ({COMMAND} photos on)"
+
+
+def arrange(args, files, size, photos, drafter, ngram=True):
+    """(arguments, expert layers on the CPU, what to log) for this model."""
+    args = without(args, DRAFTING, {"--spec-default"})
+    args = without(args, PHOTOS) if not photos else args
+    extra = os.path.getsize(drafter) if drafter else 0
+    memory = citron.available() - SPARE - sum(os.path.getsize(path) for path in photos)
+    count, blocks = layers_on_cpu(files[0], size, extra, min(gpu_limit() - gpu.used() - MARGIN, memory))
+    args = [*args, "--ctx-size", str(size), "--load-mode", "mmap", "--fit", "off", "--n-gpu-layers", "99", "--n-cpu-moe", str(blocks), "--parallel", "1",
+            "--cache-ram", str(OLD_PROMPTS)]
+    if photos:
+        args.append("--no-mmproj-offload")
+    if drafter:
+        args += ["--model-draft", drafter, "--spec-type", "draft-mtp", "--spec-draft-n-max", str(DRAFTED), "--spec-draft-ngl", "99"]
+    elif ngram:
+        args += NGRAM
+    return args, count, f"context {size}, expert layers on the CPU: {count}, " + ("photos are on" if photos else f"photos are off ({COMMAND} photos on)")

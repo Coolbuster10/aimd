@@ -1,0 +1,272 @@
+From 9205d54c8cf0af5eca2d9c7b4612ff4f12586236 Mon Sep 17 00:00:00 2001
+From: Kamil Skowron <1019893+Cinderella-Man@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 21:54:22 +0100
+Subject: [PATCH 2/5] vulkan: implement mmvq for iq2_xxs, iq2_xs, iq2_s,
+ iq3_xxs, iq3_s and iq4_nl
+
+Assisted-by: Claude Opus 5.5
+Assisted-by: OpenAI Codex (GPT-6)
+(cherry picked from commit 35e425354dd5036be8c777d79f96299c62f6b8b3)
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          |  24 ++++
+ .../vulkan-shaders/mul_mat_vecq.comp          |   6 +-
+ .../vulkan-shaders/mul_mat_vecq_funcs.glsl    | 124 +++++++++++++++++-
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   4 +-
+ 4 files changed, 153 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 3db0005..eef8a9f 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4185,7 +4185,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                     {GGML_TYPE_Q6_K, arr_dmmv_q6_k_q8_1[reduc], rm_kq_int},
+                     {GGML_TYPE_IQ1_S, arr_dmmv_iq1_s_q8_1[reduc], rm_iq_int(i)},
+                     {GGML_TYPE_IQ1_M, arr_dmmv_iq1_m_q8_1[reduc], rm_iq_int(i)},
++                    {GGML_TYPE_IQ2_XXS, arr_dmmv_iq2_xxs_q8_1[reduc], rm_iq_int(i)},
++                    {GGML_TYPE_IQ2_XS, arr_dmmv_iq2_xs_q8_1[reduc], rm_iq_int(i)},
++                    {GGML_TYPE_IQ2_S, arr_dmmv_iq2_s_q8_1[reduc], rm_iq_int(i)},
++                    {GGML_TYPE_IQ3_XXS, arr_dmmv_iq3_xxs_q8_1[reduc], rm_iq_int(i)},
++                    {GGML_TYPE_IQ3_S, arr_dmmv_iq3_s_q8_1[reduc], rm_iq_int(i)},
+                     {GGML_TYPE_IQ4_XS, arr_dmmv_iq4_xs_q8_1[reduc], rm_stdq_int},
++                    {GGML_TYPE_IQ4_NL, arr_dmmv_iq4_nl_q8_1[reduc], rm_stdq_int},
+                 };
+ 
+                 const bool use_four_rows = is_rdna3_or_4 && i >= 4;
+@@ -4253,7 +4259,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ1_S], arr_dmmv_id_iq1_s_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
+             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ1_M], arr_dmmv_id_iq1_m_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
++            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ2_XXS], arr_dmmv_id_iq2_xxs_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
++            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ2_XS], arr_dmmv_id_iq2_xs_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
++            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ2_S], arr_dmmv_id_iq2_s_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
++            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ3_XXS], arr_dmmv_id_iq3_xxs_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
++            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ3_S], arr_dmmv_id_iq3_s_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
+             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ4_XS], arr_dmmv_id_iq4_xs_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, true, use_subgroups, subgroup_size_int);
++            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ4_NL], arr_dmmv_id_iq4_nl_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, true, use_subgroups, subgroup_size_int);
+         }
+     }
+ 
+@@ -7339,7 +7351,13 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+             case GGML_TYPE_Q6_K:
+             case GGML_TYPE_IQ1_S:
+             case GGML_TYPE_IQ1_M:
++            case GGML_TYPE_IQ2_XXS:
++            case GGML_TYPE_IQ2_XS:
++            case GGML_TYPE_IQ2_S:
++            case GGML_TYPE_IQ3_XXS:
++            case GGML_TYPE_IQ3_S:
+             case GGML_TYPE_IQ4_XS:
++            case GGML_TYPE_IQ4_NL:
+                 break;
+             default:
+                 return nullptr;
+@@ -7440,7 +7458,13 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
+             case GGML_TYPE_Q6_K:
+             case GGML_TYPE_IQ1_S:
+             case GGML_TYPE_IQ1_M:
++            case GGML_TYPE_IQ2_XXS:
++            case GGML_TYPE_IQ2_XS:
++            case GGML_TYPE_IQ2_S:
++            case GGML_TYPE_IQ3_XXS:
++            case GGML_TYPE_IQ3_S:
+             case GGML_TYPE_IQ4_XS:
++            case GGML_TYPE_IQ4_NL:
+                 break;
+             default:
+                 return nullptr;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
+index 22aaef0..a8658a2 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
+@@ -16,7 +16,8 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+ #define K_PER_ITER 16
+ #elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
+ #define K_PER_ITER 8
+-#elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ4_XS)
++#elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL) || \
++      defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S)
+ #define K_PER_ITER 32
+ #else
+ #error unimplemented
+@@ -58,8 +59,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
+         const uint b_block_idx_inner = b_block_idx % 4;
+         cache_b_ds = vec2(data_b[b_block_idx_outer].ds[b_block_idx_inner]);
+ 
+-#if QUANT_R == 2
+-        // Assumes K_PER_ITER == 8
++#if QUANT_R == 2 && K_PER_ITER == 8
+         cache_b_qs[0] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx];
+         cache_b_qs[1] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + b_qs_idx + 4];
+ #else
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq_funcs.glsl
+index a8dc29e..565e5c1 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq_funcs.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq_funcs.glsl
+@@ -498,12 +498,13 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
+ }
+ #endif
+ 
+-#if defined(DATA_A_IQ4_XS)
++#if defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
+ struct a_tile {
+     uvec4 qs;
+     float d;
+ };
+ 
++#if defined(DATA_A_IQ4_XS)
+ a_tile load_a_tile(const uint ib_a, const uint iqs) {
+     const uint ib = ib_a / 8;
+     const uint ib32 = ib_a % 8;
+@@ -520,6 +521,18 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
+ 
+     return t;
+ }
++#else
++// one iq4_nl block holds one q8_1 block
++a_tile load_a_tile(const uint ib_a, const uint iqs) {
++    a_tile t;
++    t.qs.x = pack32(u16vec2(data_a_packed16[ib_a].qs[0], data_a_packed16[ib_a].qs[1]));
++    t.qs.y = pack32(u16vec2(data_a_packed16[ib_a].qs[2], data_a_packed16[ib_a].qs[3]));
++    t.qs.z = pack32(u16vec2(data_a_packed16[ib_a].qs[4], data_a_packed16[ib_a].qs[5]));
++    t.qs.w = pack32(u16vec2(data_a_packed16[ib_a].qs[6], data_a_packed16[ib_a].qs[7]));
++    t.d = float(data_a[ib_a].d);
++    return t;
++}
++#endif
+ 
+ FLOAT_TYPE dot_a_tile(const a_tile t) {
+     int32_t q_sum = 0;
+@@ -681,6 +694,115 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
+ }
+ #endif
+ 
++#if defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S)
++// Grid words hold magnitudes as int8x4, signs are separate bits (bit j for byte j).
++// Negate a byte as (v ^ 0xFF) + 1. No grid value is 0, so the +1 never carries into the next byte.
++int32_t iq_apply_signs4(const uint grid, const uint signs) {
++    const uint s = ((signs & 0xFu) * 0x00204081u) & 0x01010101u; // bit j -> lowest bit of byte j
++    return int32_t((grid ^ (s * 0xFFu)) + s);
++}
++
++// 7 stored sign bits, the 8th gives an even count (ksigns_iq2xs)
++uint iq_signs8(const uint s7) {
++    return s7 | ((bitCount(s7) & 1u) << 7);
++}
++
++struct a_tile {
++    i32vec4 qs0;
++    i32vec4 qs1;
++    float d0; // weights 0-15
++    float d1; // weights 16-31
++};
++
++a_tile load_a_tile(const uint ib_a, const uint iqs) {
++    const uint ib = ib_a / 8;
++    const uint ib32 = ib_a % 8;
++
++    int32_t w[8];
++    float d0, d1;
++#if defined(DATA_A_IQ2_XXS)
++    const uint qs = pack32(u16vec2(data_a_packed16[ib].qs[4 * ib32 + 0], data_a_packed16[ib].qs[4 * ib32 + 1]));
++    const uint signscale = pack32(u16vec2(data_a_packed16[ib].qs[4 * ib32 + 2], data_a_packed16[ib].qs[4 * ib32 + 3]));
++    [[unroll]] for (uint l = 0; l < 4; ++l) {
++        const uvec2 grid = iq2xxs_grid[bitfieldExtract(qs, 8 * int(l), 8)];
++        const uint signs = iq_signs8(bitfieldExtract(signscale, 7 * int(l), 7));
++        w[2 * l + 0] = iq_apply_signs4(grid.x, signs);
++        w[2 * l + 1] = iq_apply_signs4(grid.y, signs >> 4);
++    }
++    d0 = float(data_a[ib].d) * 0.25f * (0.5f + float(signscale >> 28));
++    d1 = d0;
++#elif defined(DATA_A_IQ2_XS)
++    [[unroll]] for (uint l = 0; l < 4; ++l) {
++        const uint q = uint(data_a[ib].qs[4 * ib32 + l]);
++        const uvec2 grid = iq2xs_grid[q & 511];
++        const uint signs = iq_signs8(q >> 9);
++        w[2 * l + 0] = iq_apply_signs4(grid.x, signs);
++        w[2 * l + 1] = iq_apply_signs4(grid.y, signs >> 4);
++    }
++    const uint scale = uint(data_a[ib].scales[ib32]);
++    d0 = float(data_a[ib].d) * 0.25f * (0.5f + float(scale & 0xF));
++    d1 = float(data_a[ib].d) * 0.25f * (0.5f + float(scale >> 4));
++#elif defined(DATA_A_IQ2_S)
++    const uint qs = pack32(u16vec2(data_a_packed16[ib].qs[2 * ib32 + 0], data_a_packed16[ib].qs[2 * ib32 + 1]));
++    const uint sg = pack32(u16vec2(data_a_packed16[ib].qs[QUANT_K / 16 + 2 * ib32 + 0], data_a_packed16[ib].qs[QUANT_K / 16 + 2 * ib32 + 1]));
++    const uint qh = uint(data_a[ib].qh[ib32]);
++    [[unroll]] for (uint l = 0; l < 4; ++l) {
++        const uvec2 grid = iq2s_grid[bitfieldExtract(qs, 8 * int(l), 8) | ((qh << (8 - 2 * l)) & 0x300)];
++        const uint signs = bitfieldExtract(sg, 8 * int(l), 8);
++        w[2 * l + 0] = iq_apply_signs4(grid.x, signs);
++        w[2 * l + 1] = iq_apply_signs4(grid.y, signs >> 4);
++    }
++    const uint scale = uint(data_a[ib].scales[ib32]);
++    d0 = float(data_a[ib].d) * 0.25f * (0.5f + float(scale & 0xF));
++    d1 = float(data_a[ib].d) * 0.25f * (0.5f + float(scale >> 4));
++#elif defined(DATA_A_IQ3_XXS)
++    const uint signscale = pack32(u16vec2(data_a_packed16[ib].qs[QUANT_K / 8 + 2 * ib32 + 0], data_a_packed16[ib].qs[QUANT_K / 8 + 2 * ib32 + 1]));
++    [[unroll]] for (uint l = 0; l < 4; ++l) {
++        const uint idx = uint(data_a_packed16[ib].qs[4 * ib32 + l]);
++        const uint signs = iq_signs8(bitfieldExtract(signscale, 7 * int(l), 7));
++        w[2 * l + 0] = iq_apply_signs4(iq3xxs_grid[idx & 0xFF], signs);
++        w[2 * l + 1] = iq_apply_signs4(iq3xxs_grid[idx >> 8], signs >> 4);
++    }
++    d0 = float(data_a[ib].d) * 0.5f * (0.5f + float(signscale >> 28));
++    d1 = d0;
++#else // DATA_A_IQ3_S
++    const uint qh = uint(data_a[ib].qh[ib32]);
++    const uint sg = pack32(u16vec2(data_a_packed16[ib].signs[2 * ib32 + 0], data_a_packed16[ib].signs[2 * ib32 + 1]));
++    [[unroll]] for (uint l = 0; l < 4; ++l) {
++        const uint idx = uint(data_a_packed16[ib].qs[4 * ib32 + l]);
++        const uint signs = bitfieldExtract(sg, 8 * int(l), 8);
++        w[2 * l + 0] = iq_apply_signs4(iq3s_grid[(idx & 0xFF) | ((qh << (8 - 2 * l)) & 0x100)], signs);
++        w[2 * l + 1] = iq_apply_signs4(iq3s_grid[(idx >> 8)   | ((qh << (7 - 2 * l)) & 0x100)], signs >> 4);
++    }
++    const uint scale = (uint(data_a[ib].scales[ib32 / 2]) >> (4 * (ib32 & 1))) & 0xF;
++    d0 = float(data_a[ib].d) * float(1 + 2 * scale);
++    d1 = d0;
++#endif
++
++    a_tile t;
++    t.qs0 = i32vec4(w[0], w[1], w[2], w[3]);
++    t.qs1 = i32vec4(w[4], w[5], w[6], w[7]);
++    t.d0 = d0;
++    t.d1 = d1;
++    return t;
++}
++
++FLOAT_TYPE dot_a_tile(const a_tile t) {
++    int32_t q_sum0 = 0;
++    q_sum0 += dotPacked4x8EXT(t.qs0.x, cache_b_qs[0]);
++    q_sum0 += dotPacked4x8EXT(t.qs0.y, cache_b_qs[1]);
++    q_sum0 += dotPacked4x8EXT(t.qs0.z, cache_b_qs[2]);
++    q_sum0 += dotPacked4x8EXT(t.qs0.w, cache_b_qs[3]);
++    int32_t q_sum1 = 0;
++    q_sum1 += dotPacked4x8EXT(t.qs1.x, cache_b_qs[4]);
++    q_sum1 += dotPacked4x8EXT(t.qs1.y, cache_b_qs[5]);
++    q_sum1 += dotPacked4x8EXT(t.qs1.z, cache_b_qs[6]);
++    q_sum1 += dotPacked4x8EXT(t.qs1.w, cache_b_qs[7]);
++
++    return FLOAT_TYPE(float(cache_b_ds.x) * (t.d0 * float(q_sum0) + t.d1 * float(q_sum1)));
++}
++#endif
++
+ // Non-hoisted path (legacy 4/8-bit types and Q2_K): reproduce the base per-column
+ // load+dot without an indexed a_tile array.
+ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 510fd94..18d521e 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -89,7 +89,9 @@ bool is_k_quant(const std::string& type_name) {
+ 
+ bool has_mmvq_shader(const std::string& type_name) {
+     return is_legacy_quant(type_name) || is_k_quant(type_name) || type_name == "mxfp4" ||
+-           type_name == "iq1_s" || type_name == "iq1_m" || type_name == "iq4_xs";
++           type_name == "iq1_s" || type_name == "iq1_m" || type_name == "iq2_xxs" || type_name == "iq2_xs" ||
++           type_name == "iq2_s" || type_name == "iq3_xxs" || type_name == "iq3_s" || type_name == "iq4_xs" ||
++           type_name == "iq4_nl";
+ }
+ 
+ bool is_iq_quant(const std::string& type_name) {
+-- 
+2.98.0
+

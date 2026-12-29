@@ -1,0 +1,82 @@
+From 6d10235fbef467a1b2c77ede254288bf348caac3 Mon Sep 17 00:00:00 2001
+From: Coolbuster10 <75755787+Coolbuster10@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:50:35 +0300
+Subject: [PATCH 4/5] vulkan: use two rows for multi-column IQ2 and IQ3 MMVQ on
+ RDNA3
+
+Two rows per workgroup are faster than four for 2 to 8 columns on a Radeon 880M.
+GGML_VK_DISABLE_IQ_MMVQ=1 returns to the dequant shaders for these five types.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h |  1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp     | 15 ++++++++++++++-
+ 2 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 06feadf..f16661a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -887,6 +887,7 @@ struct vk_device_struct {
+     bool integer_dot_unsigned {};
+     // 0: default, 1: force mmvq, -1: disable mmvq
+     int32_t mmvq_mode;
++    bool disable_iq_mmvq;
+ 
+     bool subgroup_size_control;
+     uint32_t subgroup_min_size;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 8ad87b2..88bb037 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2443,6 +2443,11 @@ static bool ggml_vk_moe_vec_shader(const vk_device & device, ggml_type type, siz
+ 
+ static constexpr uint32_t matmul_fp16_vector_width = 8;
+ 
++static bool is_iq2_or_iq3(ggml_type type) {
++    return type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S ||
++           type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S;
++}
++
+ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
+ 
+@@ -4195,12 +4200,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                 };
+ 
+                 const bool use_four_rows = is_rdna3_or_4 && i >= 4;
++                // RDNA3: two rows are faster for the IQ2/IQ3 types with several columns (measured on a Radeon 880M).
++                const bool use_two_rows_iq = device->architecture == AMD_RDNA3 && i >= 1;
+                 const bool rdna4_amd_prop = device->architecture == AMD_RDNA4 && device->driver_id == vk::DriverId::eAmdProprietary;
+                 for (const auto & shader : shaders) {
+                     // Four rows can be slower for these quants on the AMD proprietary driver.
+                     const bool use_default_rows = rdna4_amd_prop &&
+                         (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
+-                    const uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
++                    const uint32_t rows = use_two_rows_iq && is_iq2_or_iq3(shader.type) ? 2u :
++                                          use_four_rows && !use_default_rows ? 4u : shader.default_rows;
+ 
+                     create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_q8_1[w][shader.type][i], shader.variants, mul_mat_vec_num_bindings,
+                                              sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1}, true, use_subgroups, subgroup_size_int);
+@@ -6708,6 +6716,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+         } else if (getenv("GGML_VK_FORCE_MMVQ")) {
+             device->mmvq_mode = 1;
+         }
++        device->disable_iq_mmvq = getenv("GGML_VK_DISABLE_IQ_MMVQ") != nullptr;
+ 
+         // publish the device only when it is fully built
+         vk_instance.devices[idx] = device;
+@@ -8900,6 +8909,10 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
+         return false;
+     }
+ 
++    if (device->disable_iq_mmvq && is_iq2_or_iq3(src0_type)) {
++        return false;
++    }
++
+     // On Mali (measured on G720) MMVQ is slower than the dequant shader, also for n > 1.
+     if (device->vendor_id == VK_VENDOR_ID_ARM) {
+         return false;
+-- 
+2.98.0
+
