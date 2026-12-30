@@ -617,6 +617,7 @@ class Launch(unittest.TestCase):
             self.assertIn(f"its lookup table is {os.path.join(self.home, at)}", err)
             self.assertIn("ngram" if "ngram" in at else "other.gguf", self.explain(model)["Lookup table"])
             self.assertNotIn("files missing", self.listed())
+            self.assertNotIn("missing", self.explain(model)["Size"])
         self.assertEqual(os.readlink(os.path.join(folder, "mmproj-BF16.gguf")), picture)  # Unsloth looks for it next to the model
         self.assertEqual(sorted(os.listdir(snapshot)), ["mmproj-BF16.gguf", "ngram", "q-00001-of-00002.gguf"])  # nothing is written beside the model
         (core,), _, _ = self.finish(self.start(args, do="unfit"))

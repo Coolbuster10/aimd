@@ -130,10 +130,7 @@ It asks where to install, where your models are, and which engines to build. **P
 
 **Models it was tested with:** [Qwen4](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), [Muse](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) and [NemoChonk](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) in the GSQ-RCO versions by ISTA-DASLab.
 
-**Qwen4's lookup table** is 11 to 41 GB and stays on disk. It can be inside the model's file, a second file (`-00002-of-00002`) or a file of its own. If Unsloth downloaded only ISTA-DASLab's first file (`-00001-of-00002`), Unsloth does not offer the model at all. Then:
-1. Download a table from the uploader's `ngram` folder into any of your model folders.
-2. Run `~/.local/share/aimd/bin/aimd link FILE` with the first file. It looks for a table that fits and links both files in AIMD's own folder. Nothing is copied or changed.
-3. Add the folder it names in Unsloth, once.
+**Qwen4's lookup table** is 11 to 41 GB and stays on disk. It can be inside the model's file, a second file (`-00002-of-00002`) or a file of its own. If Unsloth downloaded only ISTA-DASLab's first file (`-00001-of-00002`), download a table from the uploader's `ngram` folder into any of your model folders. AIMD finds it when the model starts, and one table serves every Qwen4 that needs it.
 
 **Faster code with Qwen4:** run `~/.local/share/aimd/bin/aimd drafter`. It downloads [DBlaze-FT](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B) by nxtlvltech (801 MB, Apache 2.0), converts it and keeps 551 MB. It shows this and asks first.
 
@@ -148,7 +145,7 @@ They are in `~/.local/share/aimd/bin`.
 | `aimd doctor` | checks everything, shows the commands that fix a problem, and says which engine really runs each model |
 | `aimd models` | the models on this computer |
 | `aimd explain FILE` | which engine would run this model right now, and why. It takes the same steps as a real launch |
-| `aimd link FILE` | puts a Qwen4 whose second file is missing together, so that Unsloth can load it |
+| `aimd link FILE` | links a Qwen4 whose second file is missing to its lookup table, as every start does by itself |
 | `aimd build qwen4` | downloads and builds an engine. Also `nemochonk` and `muse`. Needed again after an update of Ruby |
 | `aimd models update` | looks for new versions of your models now, and asks before it downloads one. See [model updates](#model-updates) |
 | `aimd updates on` | the same once a week, with a notification. Off unless you turn it on |

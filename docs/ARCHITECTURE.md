@@ -98,8 +98,9 @@ the model if the weights fit in memory, with one notification. Otherwise nothing
 
 **The lookup table** (`table.py`) may be in the model's file, in its second shard, or in a file that Unsloth names with `--ple`. If it is missing, the router looks
 for a file with exactly this one tensor in the right shape, in the same download first and then in all model folders, and links it next to the
-model in `linked/` in the AIMD folder. It never counts as memory. Unsloth 2026.12.15 does not offer a lone first shard (**checked** with its own functions), so `aimd link`
-makes the same links before a launch, for a folder that the owner adds to Unsloth.
+model in `linked/` in the AIMD folder. It never counts as memory. Unsloth 2026.12.17 offers and accepts a
+lone first shard (**checked** with its own functions, not in the app), so no folder has to be added there. With `linked/` added, each model is listed
+twice. `aimd link` makes the same links before a launch.
 
 **Routing rules for Citron**
 1. `general.architecture` is `qwen4exp` **and** the model's dimensions are the ones Citron is written for. The

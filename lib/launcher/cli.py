@@ -11,7 +11,7 @@ BESIDE = ("dflash-", "mtp-")  # drafters in the model's folder
 USAGE = f"""usage: {COMMAND} status         the model that runs now, its engine and context, and the free memory
        {COMMAND} explain FILE   which engine runs this model, and why
        {COMMAND} models         the models on this laptop
-       {COMMAND} link FILE      a Qwen4 whose second file is missing: put it together with links, so that Unsloth can load it
+       {COMMAND} link FILE      link a Qwen4 whose second file is missing to its lookup table, as every start does by itself
        {COMMAND} doctor         checks everything {NAME} needs, and says how to fix a problem
        {COMMAND} build qwen4|nemochonk|muse  download and build the faster engine for this model, and use it
        {COMMAND} drafter        download and convert the drafter for Qwen4, which makes writing code faster. Asks first
@@ -164,9 +164,11 @@ def changed(version):
 
 
 def size(path):
-    """(GiB of the whole model, number of missing files)."""
+    """(GiB of the whole model, number of missing files). A Qwen4's lookup table may be anywhere that a launch finds it."""
     files = gguf.shards(path)
     there = [f for f in files if os.path.isfile(f)]
+    if len(there) < len(files) and citron.is_it([path]) and (found := table.find(path)):
+        files = there = [*there, found]
     return sum(os.path.getsize(f) for f in there) / 2**30, len(files) - len(there)
 
 
@@ -188,7 +190,7 @@ def drafter(path, engine):
 
 
 def link(path, folder):
-    """Unsloth does not offer a model that lacks its second file. It does offer links to both, in a folder that the owner adds."""
+    """What a launch does by itself for a model that lacks its second file, to see beforehand whether a table fits."""
     if not citron.is_it([path]):
         raise ValueError(f"{os.path.basename(path)} is not Qwen4-35B-A3B, so it needs no lookup table")
     where, extra, note = table.complete(path, folder)
@@ -199,7 +201,7 @@ def link(path, folder):
     if extra:
         print(f"Nothing to link: {note}, and {NAME} passes it on by itself.")
         return 0
-    print(f"Linked: {where}\nNow {note}\nIn Unsloth, add this model folder once: {os.path.join(folder, table.FOLDER)}")
+    print(f"Linked: {where}\nNow {note}\nChoose the model in Unsloth as usual. No folder has to be added there.")
     return 0
 
 
@@ -281,8 +283,6 @@ def show(path):
     try:
         architecture = str(gguf.Header(path, tensors=False).metadata.get("general.architecture", "unknown"))
         gib, missing = size(path)
-        if missing and citron.is_it([path]) and (found := table.find(path)):  # a launch finds it there too
-            gib, missing = gib + os.path.getsize(found) / 2**30, 0
     except (OSError, gguf.BadModel) as error:
         print(f"  cannot read  {os.path.basename(path)}: {error}")
         return
