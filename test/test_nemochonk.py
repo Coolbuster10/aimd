@@ -15,7 +15,7 @@ from test_router import PATCHED, ROOT
 
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 import stand_in
-from launcher import child, nemochonk, needs, reclaim, router
+from launcher import child, nemochonk, needs, reclaim, router, structure
 from launcher.name import COMMAND
 
 SETTINGS = f".config/{COMMAND}/config.json"
@@ -52,7 +52,7 @@ class Nemochonk(unittest.TestCase):
             files = [self.model("other-name.gguf", **change)]
             self.assertTrue(nemochonk.is_it(files), change)
             nemochonk.check_model(files)
-        for path in (self.model("other.gguf", "nemotron"), self.model("deeper.gguf", block_count=41), "/missing.gguf"):
+        for path in (self.model("other.gguf", "nemotron"), self.model("deeper.gguf", block_count=41), self.model("mtp.gguf", without=[t for t in structure.tensors("nemochonk") if t.startswith("blk.")]), "/missing.gguf"):
             self.assertFalse(nemochonk.is_it([path]))
         self.assertFalse(nemochonk.is_it([]))
 

@@ -28,7 +28,7 @@ def same(have, want):
 
 
 def other_size(header, architecture, settings, lists):
-    """The first setting that is not as wanted, as text, or None. Each must be there, and no other.
+    """The first thing that is not as wanted, as text, or None. Each must be there, and no other.
 
     A list that is None may have any value: the engine reads it, or the shapes of the tensors say the same.
     """
@@ -43,6 +43,8 @@ def other_size(header, architecture, settings, lists):
     for name in sorted(wanted.keys() | found.keys()):
         if not (name in lists and lists[name] is None) and not same(found.get(name), wanted.get(name)):
             return f"{name} is {found.get(name)}, not {wanted.get(name)}"
+    if not any(name.startswith("blk.0.") for name in header.kinds):
+        return "it has none of the first layer, so it is only a part, such as a drafter"
     return None
 
 
