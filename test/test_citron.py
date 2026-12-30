@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
@@ -17,7 +18,7 @@ from launcher.name import COMMAND, NAME
 SETTINGS = f".config/{COMMAND}/config.json"
 
 import stand_in
-from launcher import citron, table
+from launcher import citron, config, memory, table
 
 with open(os.path.join(ROOT, "test", "launches-qwen4.json"), encoding="utf-8") as file:
     LAUNCHES = json.load(file)
@@ -169,6 +170,14 @@ class Memory(unittest.TestCase):
             self.assertFalse(self.fits(most + 4095, context), context)
             self.assertTrue(self.fits(most + 4096 + 2048, context), context)
 
+    def test_full_memory_leaves_one_and_a_half(self):
+        with mock.patch.object(config, "read", lambda: {"memory": "full"}), mock.patch.object(citron.gpu, "limit", lambda: 27 << 30), mock.patch.object(citron.gpu, "used", lambda: 0):
+            for context, most in self.MEASURED.items():
+                self.assertFalse(self.fits(most + 1535, context), context)
+                self.assertTrue(self.fits(most + 1536 + 2048, context), context)
+            with mock.patch.object(citron.gpu, "limit", lambda: 17 << 30):
+                self.assertFalse(self.fits(30000, 262144))
+
     def test_the_table_inside_a_single_file_stays_on_disk(self):
         with_table = self.files[0] + "-table"
         stand_in.lookup_table(with_table)
@@ -295,6 +304,34 @@ class Launch(unittest.TestCase):
     def test_a_size_set_in_unsloth_is_told_from_auto(self):
         _, err, _ = self.finish(self.start([*self.args, "-c", "142336", "--fit-ctx", "142336"], free=6 << 30))
         self.assertIn("(set in Unsloth)", err)
+
+    def running(self):
+        with open(os.path.join(self.home, COMMAND, "running.json")) as file:
+            return json.load(file)
+
+    def test_full_memory_chooses_the_largest_context_for_auto(self):
+        self.settings(citron="~/citron", drafter="~/drafter.gguf", memory="full")
+        for file, size in (("mem_info_vram_total", 0), ("mem_info_gtt_total", 27 << 30)):
+            with open(os.path.join(self.card, file), "w") as total:
+                total.write(str(size))
+        def started(args, free):
+            process = self.start(args, free=free)
+            self.wait_until_ready()
+            running = self.running()
+            process.terminate()
+            (engine,), err, _ = self.finish(process)
+            return int(engine["citron"][engine["citron"].index("--context-size") + 1]), err, running["fit"]
+        self.assertEqual(started(self.args, 24 << 30)[0], 262144)
+        small, err, fit = started(self.args, int(3.6 * 2**30))
+        self.assertTrue(60000 < small < 70000 and small % 1024 == 0, small)  # 1.5 GiB stay free, 1 is for kept chats, 1.1 is left
+        self.assertIn(f"context {small} (the largest that fits)", err)
+        self.assertEqual((fit["kind"], fit["per_token"]), ("qwen4", citron.PER_TOKEN))
+        self.assertEqual(started([*self.args, "--fit-ctx", "32000"], 24 << 30)[0], 32000)  # chosen by the owner
+        with open(os.path.join(self.card, "mem_info_gtt_total"), "w") as total:
+            total.write(str(2 << 30))
+        small, err, _ = started(self.args, 24 << 30)
+        self.assertLess(small, 110000)
+        self.assertIn(f"the graphics memory limit of 2.0 GiB allows only {small} tokens, and the free memory 262144", err)
 
     def test_pictures_need_the_image_file(self):
         image = os.path.join(self.home, "mmproj.gguf")

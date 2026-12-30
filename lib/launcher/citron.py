@@ -3,7 +3,7 @@ import json
 import os
 import subprocess
 
-from . import config, gguf, gpu, structure, table, turn
+from . import config, gguf, gpu, memory, structure, table, turn
 from .name import COMMAND
 from .name import NAME as PROJECT
 
@@ -30,7 +30,6 @@ DRAFTER_TYPES = {"F32", "BF16", "Q8_0"}
 GPUS = gpu.TESTED
 
 MIB = 1 << 20
-SPARE = 4096 * MIB  # must stay free for the rest of the laptop
 CHAT_CACHE = 1024  # MiB of RAM for chats that are not the current one
 # Measured on the 880M with drafter, image part and a full chat cache, 32K to 142K tokens. The size of the files covers the
 # fixed part. The closest case is a full 142K chat: 18.8 GiB measured, 19.1 estimated.
@@ -209,9 +208,16 @@ def weights(files):
     return sum(os.path.getsize(f) - gguf.Header(f).tensor_size(table.NAME) for f in files)
 
 
+def room(files):
+    """Bytes for the context: (in the free memory, in what the graphics chip may use). Below zero if not even the model fits."""
+    model = weights(files)
+    graphics = gpu.limit() - gpu.used() - gpu.MARGIN - model
+    return available() - memory.mode().qwen4 - model - CHAT_CACHE * MIB, graphics if memory.mode() is memory.FULL else 1 << 60
+
+
 def largest_context(files):
-    """What fits in the free memory now. Below zero if not even the model does."""
-    return (available() - SPARE - weights(files) - CHAT_CACHE * MIB) // PER_TOKEN // 1024 * 1024
+    """What fits now. Below zero if not even the model does."""
+    return min(room(files)) // PER_TOKEN // 1024 * 1024
 
 
 def too_large_for_core(files, least):
@@ -221,12 +227,15 @@ def too_large_for_core(files, least):
 
 
 def check_memory(files, context, chosen):
-    room = available() - SPARE - weights(files) - CHAT_CACHE * MIB
-    if room < PER_TOKEN * context:
+    left, graphics = room(files)
+    if min(left, graphics) < PER_TOKEN * context:
         largest = largest_context(files)
         advice = f"The largest context that fits now is {largest}" if largest >= 4096 else "No context fits now"
-        raise No(f"a context of {context} tokens ({chosen}) would leave {(SPARE + room - PER_TOKEN * context) / 2**30:.2f} GiB of "
-                 f"memory free, and {SPARE / 2**30:.0f} must stay free. {advice}")
+        if left >= PER_TOKEN * context:
+            raise No(f"{memory.limited(context, PER_TOKEN, left, graphics, gpu.limit())}. {advice}")
+        spare = memory.mode().qwen4
+        raise No(f"a context of {context} tokens ({chosen}) would leave {(spare + left - PER_TOKEN * context) / 2**30:.2f} GiB of "
+                 f"memory free, and {spare / 2**30:.2g} must stay free. {advice}")
 
 
 def drafter(given):
@@ -256,7 +265,7 @@ def program():
 
 
 def command(args, env):
-    """(command, port, what to log) for this launch, or No."""
+    """(command, port, what to log, what `status` needs to know about its memory) for this launch, or No."""
     given = options(args)
     folder, line = config.path("citron"), [program()]
     model = given.get("--model")
@@ -272,14 +281,15 @@ def command(args, env):
         port, context = int(given.get("--port", 8080)), int(given.get("--ctx-size", 0))
     except ValueError:
         raise No("the port or the context size is not a number") from None
-    if context <= 0:
-        context = gguf.Header(model, tensors=False).metadata.get(ARCHITECTURE + ".context_length", 0)
+    longest = gguf.Header(model, tensors=False).metadata.get(ARCHITECTURE + ".context_length", 0)
+    most = min(memory.mode().auto["qwen4"] or longest, longest or 1 << 60)
+    fitted = memory.mode().auto["qwen4"] and "--fit-ctx" not in given  # Unsloth's Auto: the largest that fits is chosen here
+    if context <= 0 or fitted:
+        context = most
     draft, note = drafter(given)
     image = given.get("--mmproj")
     chosen = "set in Unsloth" if "--fit-ctx" in given else "Unsloth's Auto"  # Unsloth sends --fit-ctx only with a size you set
-    files = ["--model", model, "--context-size", str(context)]
-    if given.get("--ple"):
-        files += ["--ngram", given["--ple"]]
+    files = ["--model", model, *(["--ngram", given["--ple"]] if given.get("--ple") else []), "--context-size", str(context)]
     try:
         ask([*line, *files, *(["--draft", draft] if draft else [])], folder, "qwen4")
     except Unfit as error:
@@ -287,14 +297,23 @@ def command(args, env):
             raise
         ask([*line, *files], folder, "qwen4")  # only the drafter does not go with this file
         draft, note = None, f"no drafter: {os.path.basename(draft)} does not go with this model ({error})"
-    check_memory([f for f in (model, draft, image) if f], context, chosen)
-    note = f"{note}, context {context} ({chosen}), {'pictures work' if image else 'no pictures: no image file next to the model'}"
+    read = [f for f in (model, draft, image) if f]
+    limit = ""
+    if fitted:
+        left, graphics = room(read)
+        context = min(context, max(4096, memory.whole(min(left, graphics) // PER_TOKEN)))
+        files[-1] = str(context)
+        limit = memory.limited(most, PER_TOKEN, left, graphics, gpu.limit())
+        chosen = "the largest that fits" if context < most else "the most that is used with Unsloth's Auto"
+    check_memory(read, context, chosen)
+    note = f"{note}, context {context} ({chosen}){'; ' + limit if limit else ''}, {'pictures work' if image else 'no pictures: no image file next to the model'}"
     line += ["--listen", f"{given.get('--host', '127.0.0.1')}:{port}", *files, "--cache-ram", str(CHAT_CACHE)]
     for option, value in (("--model-id", given.get("--alias")), ("--api-key-file", given.get("--api-key-file")),
                           ("--mmproj", image), ("--draft", draft)):
         if value:
             line += [option, value]
-    return line, port, note
+    fit = {"kind": "qwen4", "gpu": weights(read), "besides": CHAT_CACHE * MIB, "per_token": PER_TOKEN, "most": most}
+    return line, port, note, fit
 
 
 def environment(env, folder=None):

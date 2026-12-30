@@ -143,7 +143,8 @@ They are in `~/.local/share/aimd/bin`.
 
 | Command | |
 |---|---|
-| `aimd status` | the model that runs now, its engine, and the free memory |
+| `aimd status` | the model that runs now, its engine, its context, the largest context that would fit, the memory mode, and the free memory |
+| `aimd memory full` | larger chats, with less memory left for other apps. `safe` is the default. See [memory modes](#memory-modes) |
 | `aimd doctor` | checks everything, shows the commands that fix a problem, and says which engine really runs each model |
 | `aimd models` | the models on this computer |
 | `aimd explain FILE` | which engine would run this model right now, and why. It takes the same steps as a real launch |
@@ -158,6 +159,21 @@ They are in `~/.local/share/aimd/bin`.
 
 Settings are in `~/.config/aimd/config.json`. `aimd` without a command lists them.
 
+### Memory modes
+
+`aimd memory full` or `aimd memory safe`, then load the model again.
+
+| | `safe` (default) | `full` |
+|---|---|---|
+| NemoChonk starts if this much stays available | 1.1 GiB | 512 MiB |
+| NemoChonk is stopped below | 1 GiB | 384 MiB, checked 50 times a second instead of 10 |
+| Qwen4 leaves free | 4 GiB | 1.5 GiB, and it is stopped below 384 MiB too |
+| Context with Unsloth's Auto | NemoChonk: up to 65,536. Qwen4: what Unsloth asks for, or llama.cpp if that does not fit | the largest that fits, up to 131,072 for NemoChonk and 262,144 for Qwen4 |
+
+A context that you set in Unsloth is used exactly if it fits. If the graphics memory limit is what blocks a larger one, the log, `aimd explain FILE` and `aimd status` name the limit it would need. AIMD never changes it.
+
+**The risk of `full`:** graphics memory cannot be moved to swap. If another app suddenly needs a lot, AIMD stops the model so that the computer does not freeze, and the answer in progress is lost. Close other apps first.
+
 ## Uninstall
 
 1. **First clear the custom llama.cpp folder in Unsloth.** Otherwise no model loads.
@@ -170,7 +186,7 @@ To update, run `git pull` and `./install` again. To switch AIMD off for a while,
 
 - **One laptop, one tester.** On any other graphics chip, the engines for Qwen4 and NemoChonk are used only if you choose them, and may fail or write wrong text.
 - **One model at a time.** A second one waits up to 30 seconds for the first to unload.
-- **NemoChonk needs about 26.5 GiB of free memory,** so close your browser first. With less it does not load, and a message says how much is missing. That is for the IQ2_XXS version. Larger ones do not fit in 32 GB, and its engine reads no K-quants (such as Q4_K_M) and no model split into several files.
+- **NemoChonk needs about 26.5 GiB of free memory** (25.8 in the memory mode `full`), so close your browser first. With less it does not load, and a message says how much is missing. That is for the IQ2_XXS version. Larger ones do not fit in 32 GB, and its engine reads no K-quants (such as Q4_K_M) and no model split into several files.
 - **Qwen4 answers one request at a time** and does not support every option, such as `response_format`. It sees pictures only with the model's `mmproj` file in the same folder.
 - **Another chat template or tokenizer:** the engines for Qwen4 and NemoChonk write chats themselves. If a file's own template would write something else, AIMD uses llama.cpp instead, and a notification says so. Only the default for how much it thinks may differ.
 - **A lookup table found in another download** is checked for its shape and type. AIMD cannot see whether a fine-tune changed its contents.

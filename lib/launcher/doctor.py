@@ -3,10 +3,10 @@ import os
 import re
 import subprocess
 
-from . import citron, config, core, engines, gguf, gpu, needs, nemochonk, unsloth
+from . import citron, config, core, engines, gguf, gpu, memory as memory_modes, needs, nemochonk, unsloth
 from .name import NAME
 
-ROOM = 20 << 30  # what Qwen4 and Muse need, with 4 GiB left for the laptop
+ROOM = 16 << 30  # what Qwen4 and Muse need, besides what stays free for the laptop
 
 
 class Problem(Exception):
@@ -171,8 +171,9 @@ def memory():
     free = citron.available()
     text = f"{free / 2**30:.1f} GiB free"
     wanted = [name for name in chosen() if needs.fits(name)]
-    if wanted and free < ROOM:
-        raise Problem(f"{text}. {needs.names(wanted)} needs more, about {ROOM >> 30} GiB or above. Unload the model that is running, or close other apps. This shows the largest:\n"
+    room = ROOM + memory_modes.mode().qwen4
+    if wanted and free < room:
+        raise Problem(f"{text}. {needs.names(wanted)} needs more, about {memory_modes.amount(room)} or above. Unload the model that is running, or close other apps. This shows the largest:\n"
                       "    ps -eo rss,comm --sort=-rss | head")
     return text
 
@@ -190,7 +191,7 @@ def engines_used():
         other_ruby(config.path("citron"), "qwen4")
         if needs.low(["qwen4"]):
             return f"{citron.NAME} is tried, but may fail: {limit}. Then {plain}, SLOWER"
-        return citron.NAME if free >= ROOM else f"{plain}, SLOWER, unless you free some memory first"
+        return citron.NAME if free >= ROOM + memory_modes.mode().qwen4 else f"{plain}, SLOWER, unless you free some memory first"
 
     def nemo():
         if not chosen().count("nemochonk"):
@@ -200,7 +201,8 @@ def engines_used():
         other_ruby(config.path("nemochonk_engine"), "nemochonk")
         if gpu.limit() < needs.LIMIT["nemochonk"] * needs.GIB:
             return f"it does NOT START: {limit}, and it needs {needs.LIMIT['nemochonk']}"
-        return f"the {nemochonk.ENGINE}" if free >= needs.NEMOCHONK * needs.GIB else f"it does NOT START now: it needs {needs.NEMOCHONK} GiB of free memory"
+        least = needs.NEMOCHONK * needs.GIB - memory_modes.SAFE.start + memory_modes.mode().start
+        return f"the {nemochonk.ENGINE}" if free >= least else f"it does NOT START now: it needs {least / needs.GIB:.1f} GiB of free memory"
 
     def answer(ask, otherwise):
         try:

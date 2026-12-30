@@ -150,6 +150,14 @@ NemoChonk Nano 95B in IQ2_XXS takes 26 GiB on the GPU's side and 1.5 GiB for its
 8. **Idle apps go to swap first,** through `memory.reclaim` of the owner's own control groups (`reclaim.py`). Terminals, the desktop and anything that
    runs a model are left alone.
 
+## Memory modes
+
+The numbers above are those of the mode `safe`. `lib/launcher/memory.py` holds every number of both modes, `aimd memory full|safe` picks one.
+In `full` the same rules use smaller margins, Qwen4 gets the watchdog too, and the available memory is read every 0.02 s instead of 0.1 (one read
+takes 10 microseconds). An app that takes 2 GiB a second gets 40 MiB between two looks, so the model is killed with more than 200 MiB left (tested with
+made-up numbers). Unsloth's Auto then means the largest context that fits. If the graphics memory limit allows less than the free memory does, the reason
+names the limit that would be needed.
+
 ## Environment
 
 Unsloth puts the AIMD folder first in `LD_LIBRARY_PATH`, which beats the path stored inside a llama.cpp binary. The

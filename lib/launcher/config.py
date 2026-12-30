@@ -8,7 +8,7 @@ PATH = f"~/.config/{COMMAND}/config.json"
 HUB = "~/.cache/huggingface/hub"
 SETTINGS = {"model_folders": list, "citron": str, "drafter": str, "core": str, "core_before": str, "load_without_mmap": bool,
             "nemochonk_photos": bool, "nemochonk_drafter": bool, "nemochonk_ngram": bool,
-            "nemochonk_engine": str, "nemochonk_engine_on": bool, "notify": str, "untested_gpu": bool}
+            "nemochonk_engine": str, "nemochonk_engine_on": bool, "notify": str, "memory": str, "untested_gpu": bool}
 WANTED = {list: "a list of folders", str: "a text", bool: "true or false"}
 
 

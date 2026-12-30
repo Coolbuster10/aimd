@@ -15,7 +15,7 @@ import sys
 sys.path.insert(0, sys.argv[1])
 from launcher import child, turn
 turn.PROC, turn.PATIENCE = sys.argv[2], float(sys.argv[3])
-child.healthy = lambda port: True
+child.healthy = lambda *_: True
 try:
     turn.take()
 except turn.Busy as busy:

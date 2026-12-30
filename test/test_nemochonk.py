@@ -15,7 +15,7 @@ from test_router import PATCHED, ROOT
 
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 import stand_in
-from launcher import child, nemochonk, needs, reclaim, router, structure
+from launcher import child, memory, nemochonk, needs, reclaim, router, structure
 from launcher.name import COMMAND
 
 SETTINGS = f".config/{COMMAND}/config.json"
@@ -141,14 +141,14 @@ print(json.dumps({{"gpu_bytes": {ENGINE_SIZE - SIZE} + size + context * {PER_TOK
         os.chmod(file.name, 0o755)
         return os.path.join(self.home, folder)
 
-    def asked(self, *args, available=30, limit=27, photos=(), drafter=None, ngram=True, **settings):
+    def asked(self, *args, available=30, limit=27, photos=(), drafter=None, ngram=True, size=None, **settings):
         """The command for the engine, or why llama.cpp runs the model."""
         cards = [mock.Mock(kind=next(iter(nemochonk.citron.GPUS)))]
         with (mock.patch.object(nemochonk.config, "read", lambda: settings), mock.patch.object(nemochonk.gpu, "cards", lambda: cards),
-              mock.patch.object(nemochonk.gpu, "used", lambda: 0), mock.patch.object(nemochonk, "gpu_limit", lambda: limit << 30),
+              mock.patch.object(nemochonk.gpu, "used", lambda: 0), mock.patch.object(nemochonk, "gpu_limit", lambda: int(limit * 2**30)),
               mock.patch.object(nemochonk.citron, "available", lambda: round(available * 2**30))):
             try:
-                return nemochonk.engine_command(["-m", self.path, "--port", "7", *args], [self.path], 65536, photos, drafter, ngram)
+                return nemochonk.engine_command(["-m", self.path, "--port", "7", *args], [self.path], 65536 if size is None else size, photos, drafter, ngram)[:3]
             except nemochonk.No as no:
                 return str(no)
 
@@ -168,7 +168,7 @@ print(json.dumps({{"gpu_bytes": {ENGINE_SIZE - SIZE} + size + context * {PER_TOK
 
     def test_an_updated_file_needs_as_much_more_as_it_is_larger(self):
         there = {"nemochonk_engine": self.engine()}
-        needed = (ENGINE_SIZE + nemochonk.ENGINE_ITSELF + nemochonk.ENGINE_SPARE + 65536 * PER_TOKEN) / 2**30
+        needed = (ENGINE_SIZE + nemochonk.ENGINE_ITSELF + memory.SAFE.start + 65536 * PER_TOKEN) / 2**30
         self.assertIn("65536", self.asked(available=needed, **there)[0])
         self.path = self.model("updated.gguf", size=SIZE + 64 * MIB)
         self.assertIn("49152", self.asked(available=needed, **there)[0])
@@ -176,7 +176,7 @@ print(json.dumps({{"gpu_bytes": {ENGINE_SIZE - SIZE} + size + context * {PER_TOK
 
     def test_the_engine_gets_the_largest_context_that_fits(self):
         there = {"nemochonk_engine": self.engine()}
-        fixed = ENGINE_SIZE + nemochonk.ENGINE_ITSELF + nemochonk.ENGINE_SPARE
+        fixed = ENGINE_SIZE + nemochonk.ENGINE_ITSELF + memory.SAFE.start
         for room, context in ((65536, "65536"), (65535, "49152"), (40000, "32768"), (32767, None)):
             got = self.asked(available=(fixed + room * PER_TOKEN) / 2**30, **there)
             if context:
@@ -197,11 +197,11 @@ print(json.dumps({{"gpu_bytes": {ENGINE_SIZE - SIZE} + size + context * {PER_TOK
         for unknown in ('{"reasoning_effort": "medium"}', '{"other": 1}', "[]", "{"):
             self.assertIn("chat template", self.asked("--chat-template-kwargs", unknown, **there))
 
-    def planned(self, available=30, limit=27, ram=31, **settings):
+    def planned(self, available=30, limit=27, ram=31, more=(), **settings):
         with (mock.patch.object(router.config, "read", lambda: settings), mock.patch.object(nemochonk.citron, "check_gpu", lambda: None),
-              mock.patch.object(nemochonk.gpu, "used", lambda: 0), mock.patch.object(nemochonk, "gpu_limit", lambda: limit << 30),
+              mock.patch.object(nemochonk.gpu, "used", lambda: 0), mock.patch.object(nemochonk, "gpu_limit", lambda: int(limit * 2**30)),
               mock.patch.object(needs, "ram", lambda: ram << 30), mock.patch.object(nemochonk.citron, "available", lambda: round(available * 2**30))):
-            return router.plan(["-m", self.path, "--port", "7"], [self.path])
+            return router.plan(["-m", self.path, "--port", "7", *more], [self.path])
 
     def test_what_a_launch_does(self):
         good, bad = self.engine(), self.engine("unfit", "its template differs")
@@ -249,25 +249,25 @@ print(json.dumps({{"gpu_bytes": {ENGINE_SIZE - SIZE} + size + context * {PER_TOK
         free = iter([1.6, 1.4, 1.3, 1.7, 1.4, 2.1, 1.2, 0.7])  # the second warning needs clearly more memory in between
         engine.poll.side_effect = lambda: 0 if engine.kill.called else None
         engine.wait.return_value = -9
-        with (mock.patch.object(child.subprocess, "Popen", lambda *_, **__: engine), mock.patch.object(child, "healthy", lambda port: False),
+        with (mock.patch.object(child.subprocess, "Popen", lambda *_, **__: engine), mock.patch.object(child, "healthy", lambda *_: False),
               mock.patch.object(child.citron, "available", lambda: next(free) * 2**30), mock.patch.object(child.time, "sleep"),
               mock.patch.object(child.notify, "news", shown.append), mock.patch.object(child.notify, "problem", lambda kind, *_: shown.append(kind)), mock.patch.object(child.notify, "fixed"),
               mock.patch.object(child.gpu, "used", lambda: 0), mock.patch.object(child.sys, "stderr")):
-            self.assertEqual(child.run([], 1, {}, None, nemochonk.LEAST, warn=nemochonk.WARN), "not enough memory")
+            self.assertEqual(child.run([], 1, {}, None, memory.SAFE.least, warn=memory.SAFE.core_warn), "not enough memory")
         self.assertEqual(shown, ["Memory is low, 1.4 GiB is left. Close some apps", "Memory is low, 1.2 GiB is left. Close some apps"])
 
-    def watched(self, free, relieve=None, stuck=False, thread=None):
+    def watched(self, free, relieve=None, stuck=False, thread=None, mode=memory.SAFE):
         """(how the engine ended, what the owner was told) when this much memory is available, a tenth of a second apart."""
         engine, shown, clock, left = mock.Mock(pid=1), [], iter(range(10**6)), list(free)
         engine.poll.side_effect = lambda: 0 if engine.kill.called or engine.terminate.called and not stuck or not left else None
         engine.wait.side_effect = lambda: -9 if engine.kill.called else 0
         thread = thread or (lambda target, args, daemon: mock.Mock(start=lambda: target(*args)))
-        with (mock.patch.object(child.subprocess, "Popen", lambda *_, **__: engine), mock.patch.object(child, "healthy", lambda port: False),
+        with (mock.patch.object(child.subprocess, "Popen", lambda *_, **__: engine), mock.patch.object(child, "healthy", lambda *_: False),
               mock.patch.object(child.citron, "available", lambda: (left.pop(0) if len(left) > 1 else left.pop() if left else 9) * 2**30),
-              mock.patch.object(child.time, "sleep"), mock.patch.object(child.time, "monotonic", lambda: next(clock) / 10),
+              mock.patch.object(child.time, "sleep"), mock.patch.object(child.time, "monotonic", lambda: next(clock) * mode.every),
               mock.patch.object(child.threading, "Thread", thread), mock.patch.object(child, "wait_until_free"),
               mock.patch.object(child.notify, "news", shown.append), mock.patch.object(child.notify, "problem", lambda kind, *_: shown.append(kind)), mock.patch.object(child.notify, "fixed"), mock.patch.object(child.sys, "stderr")):
-            return child.run([], 1, {}, None, nemochonk.LEAST, warn=nemochonk.ENGINE_WARN, relieve=relieve), shown, [how for how in ("terminate", "kill") if getattr(engine, how).called]
+            return child.run([], 1, {}, None, mode.least, warn=mode.warn, relieve=relieve, every=mode.every, patience=mode.patience), shown, [how for how in ("terminate", "kill") if getattr(engine, how).called]
 
     def test_a_short_dip_does_not_stop_the_model(self):
         self.assertEqual(self.watched([1.5, .95, .95, 1.5, 1.5])[0], "exit code 0")
@@ -276,6 +276,44 @@ print(json.dumps({{"gpu_bytes": {ENGINE_SIZE - SIZE} + size + context * {PER_TOK
         self.assertEqual(self.watched([1.5] + [.95] * 60, stuck=True)[2], ["terminate", "kill"])
         how, _, asked = self.watched([1.5, .7, 1.5, 1.5])
         self.assertEqual((how, asked), ("not enough memory", ["kill"]))
+
+    def test_the_smaller_margin_is_watched_more_closely(self):
+        full, mib = memory.FULL, 1 / 1024
+        self.assertEqual(self.watched([400 * mib] * 500, mode=full)[0], "exit code 0")  # more than 384 MiB: it goes on
+        how, _, asked = self.watched([1] + [350 * mib] * 100, mode=full)
+        self.assertEqual((how, asked), ("not enough memory", ["terminate"]))
+        # Another program takes 2 GiB a second. The engine is killed while there is still memory left.
+        free = [1 - 2 * step * full.every for step in range(100)]
+        self.assertEqual(self.watched([left for left in free if left > 0], mode=full)[2][-1], "kill")
+        at = next(left for left in free if left < 0.75 * 384 * mib)
+        self.assertGreater(at, 200 * mib)
+
+    def test_full_memory(self):
+        full = {"memory": "full", "nemochonk_engine": self.engine()}
+        fixed = (ENGINE_SIZE + nemochonk.ENGINE_ITSELF) / 2**30
+        def got(spare, size=131072, limit=27, **settings):
+            return self.asked(available=fixed + (spare + 0.01) / 1024, size=size, limit=limit, **{**full, **settings})
+        def size(answer):
+            return int(answer[0][answer[0].index("--context-size") + 1])
+        self.assertEqual(size(got(512 + 660)), 131072)
+        self.assertEqual(size(got(512 + 400)), 78848)  # Auto: the largest that fits
+        self.assertEqual(size(got(512 + 165)), 32768)
+        self.assertIn("GiB of memory is missing", got(512 + 160))
+        self.assertIn("GiB of memory is missing", got(512 + 400, memory="safe"))
+        self.assertEqual(size(got(512 + 400, 50000)), 50000)  # exactly what the owner chose
+        self.assertEqual(size(got(512 + 50, 8000)), 8000)
+        self.assertEqual(size(got(4096, 200000)), 200000)
+        blocked = got(4096, limit=25.25)  # 25856 MiB, of which 256 are kept and 25354 are the model
+        self.assertEqual(size(blocked), 48128)
+        self.assertIn("the graphics memory limit of 25.2 GiB allows only 48128 tokens, and the free memory 131072. That needs a limit of 25.7 GiB", blocked[2])
+        self.assertNotIn("graphics memory limit", got(512 + 400)[2])
+
+    def test_the_context_of_a_launch(self):
+        there = {"nemochonk_engine": self.engine()}
+        for more, settings, wanted in (([], {}, 65536), ([], {"memory": "full"}, 131072), (["-c", "443648"], {"memory": "full"}, 131072),
+                                       (["-c", "90000", "--fit-ctx", "90000"], {"memory": "full"}, 90000), (["-c", "90000"], {}, 65536)):
+            command = self.planned(limit=28, more=more, **there, **settings).command
+            self.assertEqual(command[command.index("--context-size") + 1], str(wanted), (more, settings))
 
     def test_idle_apps_are_moved_before_the_owner_is_told(self):
         moved = []

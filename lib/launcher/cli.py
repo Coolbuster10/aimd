@@ -2,7 +2,7 @@
 import os
 import sys
 
-from . import citron, config, core, doctor, drafter as qwen4_drafter, engines, gguf, loading, nemochonk, notify, router, status, table, turn
+from . import citron, config, core, doctor, drafter as qwen4_drafter, engines, gguf, loading, memory as memory_modes, nemochonk, notify, router, status, table, turn
 from .name import COMMAND, NAME
 
 PARTS = {"clip": "image part", "dflash": "drafter"}
@@ -20,6 +20,7 @@ USAGE = f"""usage: {COMMAND} status         the model that runs now, its engine 
        {COMMAND} photos on|off  whether NemoChonk can see photos. Off saves memory
        {COMMAND} ngram on|off   whether NemoChonk drafts text that was in the chat before. On is faster for editing
        {COMMAND} engine on|off  whether NemoChonk runs on the engine made for it. Off: always on llama.cpp
+       {COMMAND} memory full|safe  how much memory stays free. Full: larger chats, but the model is stopped if other apps need much
        {COMMAND} notify off|problems|all  which notifications to show. Without this setting: problems
 
 Settings in {config.PATH}, all optional:
@@ -60,6 +61,8 @@ def main(args, folder):
             return ngram(args[1] == "on")
         if args in (["engine", "on"], ["engine", "off"]):
             return engine(args[1] == "on")
+        if len(args) == 2 and args[0] == "memory" and args[1] in memory_modes.MODES:
+            return memory(args[1])
         if len(args) == 2 and args[0] == "notify" and args[1] in notify.LEVELS:
             return notifications(args[1])
     except BrokenPipeError:
@@ -116,6 +119,14 @@ def engine(on):
         print("NemoChonk runs on the engine made for it when there is enough free memory. Load the model again to apply this.")
     except nemochonk.No as no:
         print(f"NemoChonk runs on llama.cpp: {no}." + (" Load the model again to apply this." if not on else ""))
+    return 0
+
+
+def memory(name):
+    config.write(memory=name)
+    mode = memory_modes.MODES[name]
+    print(f"Memory mode: {name}. NemoChonk starts if {memory_modes.amount(mode.start)} stays available and is stopped below {memory_modes.amount(mode.least)}. "
+          f"Qwen4 leaves {memory_modes.amount(mode.qwen4)} free." + (" Close other apps before you load a model." if mode is memory_modes.FULL else "") + " Load the model again to apply this.")
     return 0
 
 

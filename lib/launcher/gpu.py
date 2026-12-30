@@ -32,6 +32,9 @@ def cards():
     return [Card(os.path.join(DRM, name, "device")) for name in names]
 
 
+MARGIN = 256 << 20  # the desktop's share of the graphics memory changes all the time
+
+
 def used():
     """Bytes in use, the chip's own memory and the shared RAM together."""
     return sum(card.bytes("vram_used", "gtt_used") for card in cards())

@@ -10,7 +10,7 @@ import os
 import re
 import time
 
-from . import citron, config, gguf, gpu, needs, structure
+from . import citron, config, gguf, gpu, memory, needs, structure
 from .name import COMMAND
 
 ARCHITECTURE = "nemochonk"
@@ -37,12 +37,9 @@ TYPES = set("F32 BF16 Q8_0 IQ1_S IQ1_M IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS
 SPARE = 2 << 30  # should stay available. With less, more layers go to the CPU's side, which Linux can drop.
 DRAFTED = 1  # tokens at a time
 OLD_PROMPTS = 1024  # MiB. The server would keep up to 8 GiB of them.
-WARN = 3 << 29  # 1.5 GiB. With less available memory than this the owner is asked to close apps.
-LEAST = 1 << 30  # And with less than this the model is stopped.
 WORKING = 5 << 28  # 1.25 GiB for compute and upload buffers
-CONTEXT = 65536  # unless the owner chose another size. Measured up to this one
+CONTEXT = 65536  # on llama.cpp, unless the owner chose another size
 PER_TOKEN = 10 << 10  # of context
-MARGIN = 256 << 20  # the desktop's share of the GPU changes all the time
 gpu_limit = gpu.limit
 
 # Drafts text that was in the chat before. Editing a file is a third faster, a new story 2% slower.
@@ -55,8 +52,6 @@ ENGINE = "NemoChonk engine"
 ENGINE_ITSELF = 300 << 20  # the program, and what the kernel needs to manage so much GPU memory: 181 MiB while loading, then 100 more
 ENGINE_CONTEXTS = (65536, 49152, 32768)  # the largest that fits, unless the owner chose a smaller one
 EFFORTS = ("low", "high", "max")
-ENGINE_SPARE = LEAST + (128 << 20)  # its memory does not grow, so this much stays available
-ENGINE_WARN = LEAST + (64 << 20)
 DRAFTING = {"-md", "--model-draft", "--spec-draft-model", "--spec-type", "--spec-draft-n-max", "--spec-draft-n-min", "--spec-draft-device",
             "--spec-draft-n-ubatch", "--spec-draft-sampling", "--spec-draft-ngl", "-ngld"}
 
@@ -136,7 +131,7 @@ def layers_on_cpu(files, context, extra, room):
 
 def too_large_for_core(files, context):
     """Why llama.cpp could not hold all of this model in memory, or None."""
-    need = sum(map(os.path.getsize, files)) + WORKING + PER_TOKEN * context + LEAST
+    need = sum(map(os.path.getsize, files)) + WORKING + PER_TOKEN * context + memory.mode().least
     missing = need - citron.available()
     if missing <= 0:
         return None
@@ -201,12 +196,12 @@ def help_loading(path, count, pid, ready):
                 read(file, header.start(name), header.start(name) + header.tensor_size(name))
 
 
-def context(asked, chosen):
+def context(asked, chosen, otherwise=CONTEXT):
     """The context to use. Unsloth's automatic size is made for models that fit: here it was 443,648 tokens, and the memory ran out.
 
     It names --fit-ctx only for a size that the owner chose.
     """
-    return asked if chosen and asked > 0 else CONTEXT
+    return asked if chosen and asked > 0 else otherwise
 
 
 def engine():
@@ -242,7 +237,7 @@ def effort(args):
 
 
 def engine_command(args, files, size, photos, drafter, ngram=True):
-    """(command, port, what to log) if the special engine can take this launch, else No."""
+    """(command, port, what to log, what `status` needs to know about its memory) if the special engine can take this launch, else No."""
     line = [engine()]
     if photos:
         raise No("it cannot see photos")
@@ -266,18 +261,20 @@ def engine_command(args, files, size, photos, drafter, ngram=True):
     per_token = said["bytes_per_token"]
     itself = said["gpu_bytes"] - per_token * ENGINE_CONTEXTS[-1]  # exact, calculated from the header
     asked = size
-    memory, room = citron.available() - ENGINE_ITSELF - ENGINE_SPARE, gpu_limit() - gpu.used() - MARGIN
-    most = (min(memory, room) - itself) // per_token
-    size = next((n for n in (asked, *ENGINE_CONTEXTS) if n <= min(asked, most)), None)
+    mode = memory.mode()
+    free, room = citron.available() - ENGINE_ITSELF - mode.start, gpu_limit() - gpu.used() - gpu.MARGIN
+    most = (min(free, room) - itself) // per_token
+    others = [memory.whole(most)] if mode is memory.FULL else ENGINE_CONTEXTS
+    size = next((n for n in (asked, *others) if min(asked, ENGINE_CONTEXTS[-1]) <= n <= min(asked, most)), None)
     if size is None:
         least = itself + per_token * min(asked, ENGINE_CONTEXTS[-1])
-        if least + ENGINE_ITSELF + ENGINE_SPARE > needs.ram():
+        if least + ENGINE_ITSELF + mode.start > needs.ram():
             raise No(f"it is too large for this computer: it takes {least / 2**30:.1f} GiB of graphics memory")
-        missing = least - min(memory, room)
+        missing = least - min(free, room)
         advice = "Close some apps, then load the model again"
-        if gpu_limit() - MARGIN < least:
+        if gpu_limit() - gpu.MARGIN < least:
             advice = f"Linux lets the graphics chip use only {gpu_limit() / 2**30:.1f} GiB. This shows how to change that: {COMMAND} doctor"
-        raise No(f"{missing / 2**30:.2f} GiB of {'memory' if memory < room else 'graphics memory'} is missing. {advice}")
+        raise No(f"{missing / 2**30:.2f} GiB of {'memory' if free < room else 'graphics memory'} is missing. {advice}")
     line += ["--listen", f"{given.get('--host', '127.0.0.1')}:{port}", "--model", given["--model"], "--context-size", str(size)]
     for option, value in (("--model-id", given.get("--alias")), ("--api-key-file", given.get("--api-key-file")),
                           ("--reasoning", level)):
@@ -286,7 +283,10 @@ def engine_command(args, files, size, photos, drafter, ngram=True):
     if ngram:
         line.append("--draft")
     context = f"context {size}" + (f" because {asked} does not fit" if size < asked else "")
-    return line, port, f"{context}, all layers on the GPU, no drafter{', only repeated text is drafted' if ngram else ''}, photos are off ({COMMAND} photos on)"
+    if mode is memory.FULL and size < asked and (limit := memory.limited(asked, per_token, free - itself, room - itself, gpu_limit())):
+        context += f"; {limit}"
+    return line, port, f"{context}, all layers on the GPU, no drafter{', only repeated text is drafted' if ngram else ''}, photos are off ({COMMAND} photos on)", {
+        "kind": "nemochonk", "gpu": itself, "besides": ENGINE_ITSELF, "per_token": per_token, "most": mode.auto["nemochonk"]}
 
 
 def arrange(args, files, size, photos, drafter, ngram=True):
@@ -294,8 +294,8 @@ def arrange(args, files, size, photos, drafter, ngram=True):
     args = without(args, DRAFTING, {"--spec-default"})
     args = without(args, PHOTOS) if not photos else args
     extra = os.path.getsize(drafter) if drafter else 0
-    memory = citron.available() - SPARE - sum(os.path.getsize(path) for path in photos)
-    count, blocks = layers_on_cpu(files, size, extra, min(gpu_limit() - gpu.used() - MARGIN, memory))
+    free = citron.available() - SPARE - sum(os.path.getsize(path) for path in photos)
+    count, blocks = layers_on_cpu(files, size, extra, min(gpu_limit() - gpu.used() - gpu.MARGIN, free))
     args = [*args, "--ctx-size", str(size), "--load-mode", "mmap", "--fit", "off", "--n-gpu-layers", "99", "--n-cpu-moe", str(blocks), "--parallel", "1",
             "--cache-ram", str(OLD_PROMPTS)]
     if photos:

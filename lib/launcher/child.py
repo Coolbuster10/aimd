@@ -7,12 +7,11 @@ import sys
 import threading
 import time
 
-from . import citron, gpu, notify, turn
+from . import citron, gpu, memory, notify, turn
 from .name import COMMAND
 
 STOP = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 FREE_WITHIN = 10  # seconds
-PATIENCE = 1  # seconds below the limit before the engine is stopped. Below three quarters of the limit it stops at once
 RELIEF = 4  # seconds more while `relieve` is at work
 RELIEVE_AGAIN = 15  # seconds between two tries
 AGAIN = 1 << 29  # this much above the limit, a warning may come again
@@ -25,8 +24,8 @@ def die_with_the_router():
     ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
 
 
-def healthy(port):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+def healthy(port, timeout=1):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         connection.request("GET", "/health")
         return connection.getresponse().status == 200
@@ -36,12 +35,13 @@ def healthy(port):
         connection.close()
 
 
-def run(command, port, env, when_ready, least=0, alongside=None, warn=0, relieve=None, model="The model"):
+def run(command, port, env, when_ready, least=0, alongside=None, warn=0, relieve=None, model="The model", every=memory.SAFE.every, patience=memory.SAFE.patience):
     """Ends this process along with the engine. Returns only if the engine failed before it was ready, with the reason,
     once it has exited and its GPU memory is free. Stops the engine if less than `least` bytes of memory are available,
     and writes to the log, or tells an owner who wants to see everything, when less than `warn` are.
     `alongside` runs in the background from the start and is given the engine's process number.
-    `relieve` is tried before that, again and again while memory is low: open apps take back what they need. `model` is its name in notifications."""
+    `relieve` is tried before that, again and again while memory is low: open apps take back what they need. `model` is its name in notifications.
+    `every`: seconds between two looks at the memory. `patience`: seconds that it may be below `least`."""
     before = gpu.used()
     engine = None
     stopping = low = warned = False
@@ -74,11 +74,11 @@ def run(command, port, env, when_ready, least=0, alongside=None, warn=0, relieve
             warned = False
         elif available < warn and not warned and not low:
             warned = True
-            text = (f"Only {available / 2**30:.1f} GiB is available. Close some apps or browser tabs. "
-                    f"Below {least / 2**30:.0f} GiB the model is stopped, so that the laptop does not freeze.")
+            text = (f"Only {memory.amount(available)} is available. Close some apps or browser tabs. "
+                    f"Below {memory.amount(least)} the model is stopped, so that the laptop does not freeze.")
             print(f"{COMMAND}: memory is getting low. {text}", file=sys.stderr, flush=True)
             # In the background: showing it can take 2 seconds, and the memory must be watched meanwhile.
-            threading.Thread(target=tell, args=(f"Memory is low, {available / 2**30:.1f} GiB is left. Close some apps",), daemon=True).start()
+            threading.Thread(target=tell, args=(f"Memory is low, {memory.amount(available)} is left. Close some apps",), daemon=True).start()
         elif relieve and available < warn and not low and not relieving.locked() and time.monotonic() - relieved > RELIEVE_AGAIN:
             threading.Thread(target=make_room, args=(), daemon=True).start()
         if available >= least:
@@ -90,15 +90,15 @@ def run(command, port, env, when_ready, least=0, alongside=None, warn=0, relieve
         waited = time.monotonic() - short_since
         if relieving.locked():
             waited = max(0, waited - RELIEF)
-        if available < least * 0.75 or waited >= 2 * PATIENCE:
+        if available < least * 0.75 or waited >= 2 * patience:
             engine.kill()  # there is no time to ask, or it was asked and is still there
-        elif waited >= PATIENCE and not low:
+        elif waited >= patience and not low:
             engine.terminate()
         else:
             return
         if not low:
             low = True
-            text = f"Less than {least / 2**30:.1f} GiB of memory was available. Close other apps, then load the model again."
+            text = f"Less than {memory.amount(least)} of memory was available. Close other apps, then load the model again."
             print(f"{COMMAND}: the model was stopped. {text}", file=sys.stderr, flush=True)
             if ready:  # else the caller says what happens next
                 notify.problem("memory", model, f"{model} was unloaded: memory ran out")
@@ -115,14 +115,14 @@ def run(command, port, env, when_ready, least=0, alongside=None, warn=0, relieve
         threading.Thread(target=alongside, args=(engine.pid,), daemon=True).start()
     ready = False
     while engine.poll() is None and not ready:
-        ready = healthy(port)
+        ready = healthy(port, 10 * every)  # an engine that does not answer must not hold up the look at the memory
         short_of_memory()
-        time.sleep(0 if ready else 0.1)
+        time.sleep(0 if ready else every)
     if ready:
         when_ready()
     while least and engine.poll() is None:
         short_of_memory()
-        time.sleep(0.1)
+        time.sleep(every)
     status = engine.wait()
     if stopping:
         if ready and not low:

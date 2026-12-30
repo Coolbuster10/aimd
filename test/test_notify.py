@@ -10,7 +10,7 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
-from launcher import child, cli, config, nemochonk, notify, router, status
+from launcher import child, cli, config, memory, nemochonk, notify, router, status
 
 GIB = 1 << 30
 MODEL = ["-m", "/x/y.gguf", "--alias", "Nemo", "--port", "1", "-c", "65536"]
@@ -54,10 +54,10 @@ class Notify(unittest.TestCase):
             return 3 if ends == "crash" and state["polls"] > 3 else None
         engine.poll.side_effect = poll
         engine.wait.side_effect = lambda: 3 if ends == "crash" else -9
-        with (mock.patch.object(child.subprocess, "Popen", lambda *_, **__: engine), mock.patch.object(child, "healthy", lambda port: ready),
+        with (mock.patch.object(child.subprocess, "Popen", lambda *_, **__: engine), mock.patch.object(child, "healthy", lambda *_: ready),
               mock.patch.object(child.signal, "signal", lambda number, handler: handlers.__setitem__(number, handler)),
               contextlib.suppress(SystemExit)):
-            child.run([], 1, {}, router.on_its_engine("Nemo", "its engine"), nemochonk.LEAST, model="Nemo")
+            child.run([], 1, {}, router.on_its_engine("Nemo", "its engine"), memory.SAFE.least, model="Nemo")
         self.free = 20 * GIB
         return self.lines()
 
@@ -142,11 +142,11 @@ class Notify(unittest.TestCase):
         self.assertEqual(cli.main(["notify", "loud"], ROOT), 2)
 
     def test_status(self):
-        self.assertEqual(self.told("status"), "Model:        none is loaded\nFree memory:  20.0 GiB\n")
+        self.assertEqual(self.told("status"), "Model:        none is loaded\nFits now:     not known. For a file: aimd explain FILE\nMemory mode:  safe\nFree memory:  20.0 GiB\n")
         router.say(MODEL, ["/x/y.gguf"], "NemoChonk engine", "context 49152", 49152)
         with mock.patch.object(child, "healthy", lambda port: True):
             self.assertEqual(self.told("status").splitlines(), ["Model:        Nemo (ready)", "Engine:       NemoChonk engine", "Context:      49,152 tokens",
-                                                                "Details:      context 49152", "Free memory:  20.0 GiB"])
+                                                                "Details:      context 49152", "Fits now:     not known. For a file: aimd explain FILE", "Memory mode:  safe", "Free memory:  20.0 GiB"])
         router.say([*MODEL, "--embedding"], ["/x/helper.gguf"], "llama.cpp", "a helper of Unsloth's")
         self.assertIn("Nemo", self.told("status"))
         notify.remember("running", {**notify.remembered("running"), "started": 1})  # that process is gone, another has its number
