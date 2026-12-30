@@ -13,7 +13,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(HERE, "lib"))
 
-from launcher import config, core, engines, needs, table, unsloth  # noqa: E402
+from launcher import config, core, engines, needs, table, unsloth, update  # noqa: E402
 from launcher.name import COMMAND, NAME  # noqa: E402
 
 PARTS = ("bin/cli", "bin/llama-server", "lib/launcher", "patches", "build-llama",
@@ -72,7 +72,7 @@ def write_record(folder, **values):
     os.replace(path + ".new", path)
 
 
-def install(folder, models, wanted):
+def install(folder, models, wanted, updates=False):
     if os.path.realpath(folder) == HERE:
         raise Stop("the program is already in this folder. Choose another one")
     before = record(folder)
@@ -102,6 +102,13 @@ def install(folder, models, wanted):
     if added or new_settings:
         config.write(model_folders=[*settings.get("model_folders", []), *added])
     core.link(os.path.join(folder, "bin"), core.patched()[0] or core.folder())
+    weekly = "off. To turn it on: " + f"{command} updates on"
+    if updates or os.path.exists(update.unit(".timer")):  # it stays on after an update of the program
+        try:
+            update.turn_on(folder)
+            weekly = f"on. To turn it off: {command} updates off"
+        except update.Problem as error:
+            weekly = f"off, because this system cannot do it: {error}"
     print(f"\n{NAME} is {'updated' if before else 'installed'} in {folder}", flush=True)
     failed = [name for name in wanted if subprocess.run([command, "build", name]).returncode]
     print(f"""
@@ -110,6 +117,8 @@ Connect it to Unsloth:
        {folder}/bin
   2. Restart Unsloth, then load a model. A notification says when a slower engine runs it.
   3. If something is wrong, run: {command} doctor
+
+Looking for new versions of your models once a week is {weekly}
 
 To uninstall, first clear that setting in Unsloth, then run: {folder}/install --uninstall""")
     if "qwen4" in wanted and "qwen4" not in failed and not config.path("drafter"):
@@ -158,6 +167,9 @@ def uninstall(folder, yes):
         shutil.rmtree(os.path.join(folder, name, "__pycache__"), ignore_errors=True)
     engines.remove(folder)
     table.remove(folder)
+    update.turn_off(folder)
+    for path in update.forget():
+        print(f"An update of a model was not finished. This file stays: {path}")
     settings = full(config.PATH)
     if found["made_settings"]:
         remove(settings)  # it did not exist before
@@ -183,6 +195,7 @@ def main():
     parser.add_argument("--folder", help="where to install")
     parser.add_argument("--models", action="append", help="a folder with models. Can be given more than once")
     parser.add_argument("--engines", help="faster engines to download and build: qwen4, muse, nemochonk, separated by commas, or all, or none")
+    parser.add_argument("--updates", action="store_true", help="look for new versions of your models on Hugging Face once a week, and ask before downloading one")
     parser.add_argument("--yes", action="store_true", help="ask nothing and use the suggestions")
     parser.add_argument("--uninstall", action="store_true")
     options = parser.parse_args()
@@ -209,7 +222,10 @@ def main():
         loud(f"CANNOT BUILD: {', '.join(wanted)}", f"{problem}\n\nThen run this again. Or install without them: ./install --engines none\n"
              f"{needs.names(wanted)} would then run on llama.cpp, which is SLOWER.")
         raise Stop("\nNothing was installed yet")
-    return install(full(folder), models, wanted)
+    updates = options.updates
+    if not updates and not options.yes and options.models is None and not os.path.exists(update.unit(".timer")):
+        updates = ask("Look for new versions of your models once a week? It asks before it downloads one. yes or no", "no") == "yes"
+    return install(full(folder), models, wanted, updates)
 
 
 def choose(names, silent):

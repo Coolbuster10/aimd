@@ -37,6 +37,9 @@ class Install(unittest.TestCase):
             file.write("a model")
         os.makedirs(f"{self.home}/tools")  # no real notifications
         shutil.copy(server, f"{self.home}/tools/notify-send")
+        with open(f"{self.home}/tools/systemctl", "w") as file:  # and no real timers
+            file.write(f"#!/bin/sh\necho \"$@\" >> '{self.runtime}/systemctl'\n[ \"$2\" = is-active ] && echo active\nexit 0\n")
+        os.chmod(file.name, 0o755)
         self.unsloth(None)
         self.folder = f"{self.home}/some where/é"
         self.before = self.tree()
@@ -66,7 +69,7 @@ class Install(unittest.TestCase):
             return json.load(file)
 
     def test_install_use_and_uninstall_leaves_nothing_behind(self):
-        status, said = self.install(answers=f"{self.folder}\n\nnone\n")
+        status, said = self.install(answers=f"{self.folder}\n\nnone\n\n")
         self.assertEqual(status, 0, said)
         self.assertIn(f"Unsloth also uses:\n  {self.home}/my models", said)
         self.assertIn(f"{self.folder}/bin", said)
@@ -119,6 +122,21 @@ case "$*" in *"$FAIL"*) [ -z "$FAIL" ] || exit 1;; esac
         self.assertEqual(self.run_it(f"{self.folder}/install", "--uninstall", "--yes")[0], 0)
         self.assertFalse(os.path.exists(self.folder))
         self.assertEqual(self.settings(), {"model_folders": [f"{self.home}/my models"], "notify": "off"})
+
+    def test_the_weekly_look_for_new_models_is_off_unless_chosen(self):
+        units = f"{self.home}/.config/systemd/user"
+        self.assertIn("once a week is off", self.install("--folder", self.folder, "--yes")[1])
+        self.assertFalse(os.path.exists(units))
+        self.assertIn("Model updates:       ok       off", self.run_it(f"{self.folder}/bin/{COMMAND}", "doctor")[1])
+        self.assertIn("once a week is on", self.install("--folder", self.folder, "--yes", "--updates")[1])
+        self.assertEqual(sorted(os.listdir(units)), [f"{COMMAND}-updates.service", f"{COMMAND}-updates.timer"])
+        self.assertIn("Model updates:       ok       on, not looked yet", self.run_it(f"{self.folder}/bin/{COMMAND}", "doctor")[1])
+        self.assertIn("once a week is on", self.install("--folder", self.folder, "--yes")[1])  # it stays on
+        self.assertEqual(self.run_it(f"{self.folder}/install", "--uninstall", "--yes")[0], 0)
+        self.assertEqual(os.listdir(units), [])
+        self.assertFalse(os.path.exists(f"{self.home}/.local/state/{COMMAND}"))
+        with open(f"{self.runtime}/systemctl") as file:
+            self.assertIn(f"disable --now {COMMAND}-updates.timer", file.read())
 
     def test_nothing_is_installed_while_a_tool_is_missing(self):
         with open(f"{self.home}/tools/python3", "w") as file:  # the only programs there: no compiler, no Ruby

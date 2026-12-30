@@ -2,7 +2,7 @@
 import os
 import sys
 
-from . import citron, config, core, doctor, drafter as qwen4_drafter, engines, gguf, loading, memory as memory_modes, nemochonk, notify, router, status, table, turn
+from . import citron, config, core, doctor, drafter as qwen4_drafter, engines, gguf, loading, memory as memory_modes, nemochonk, notify, reclaim, router, status, table, turn, update as updates
 from .name import COMMAND, NAME
 
 PARTS = {"clip": "image part", "dflash": "drafter"}
@@ -21,6 +21,8 @@ USAGE = f"""usage: {COMMAND} status         the model that runs now, its engine 
        {COMMAND} ngram on|off   whether NemoChonk drafts text that was in the chat before. On is faster for editing
        {COMMAND} engine on|off  whether NemoChonk runs on the engine made for it. Off: always on llama.cpp
        {COMMAND} memory full|safe  how much memory stays free. Full: larger chats, but the model is stopped if other apps need much
+       {COMMAND} models update  looks for new versions of your models, and asks before it downloads one
+       {COMMAND} updates on|off the same once a week, with a notification
        {COMMAND} notify off|problems|all  which notifications to show. Without this setting: problems
 
 Settings in {config.PATH}, all optional:
@@ -44,6 +46,12 @@ def main(args, folder):
             return status.main()
         if args == ["models"]:
             return models()
+        if args == ["models", "update"]:
+            return updates.by_hand(input)
+        if args == ["models", "check"]:  # what the timer starts
+            return updates.by_timer()
+        if args in (["updates", "on"], ["updates", "off"]):
+            return weekly(args[1] == "on", os.path.dirname(folder))
         if args == ["doctor"]:
             return doctor.main(folder)
         if len(args) == 2 and args[0] == "build" and args[1] in engines.SETTINGS:
@@ -70,7 +78,7 @@ def main(args, folder):
     except EOFError:
         print(f"{COMMAND}: no answer, so nothing was done", file=sys.stderr)
         return 1
-    except (OSError, ValueError, doctor.Problem) as error:
+    except (OSError, ValueError, doctor.Problem, updates.Problem) as error:
         print(f"{COMMAND}: {error}", file=sys.stderr)
         return 1
     print(USAGE, file=sys.stderr)
@@ -98,6 +106,15 @@ def rollback():
     version = doctor.runs(core.folder() if before == core.OFF else os.path.expanduser(before))
     config.write(core=before, core_before=settings.get("core", core.OFF))
     return changed(version)
+
+
+def weekly(on, folder):
+    if not on:
+        print("Off." if updates.turn_off(folder) else "It was not on.")
+        return 0
+    updates.turn_on(folder)
+    print(f"On. Once a week {NAME} compares your models with those of {updates.AUTHOR} on Hugging Face. Nothing is downloaded before you click Update.")
+    return 0
 
 
 def photos(on):
@@ -198,7 +215,9 @@ def explain(path, folder):
     meta = header.metadata
     architecture = str(meta.get("general.architecture", "unknown"))
     gib, missing = size(path)
-    # The same steps as in a real launch.
+    # The same steps as in a real launch, which first moves idle apps to swap for this model.
+    if nemochonk.is_it([path]) and not turn.others():
+        reclaim.idle_apps()
     args, files, found = router.with_table(as_unsloth(path), gguf.shards(path), folder)
     chosen = router.plan(args, files)
     engine, reason = chosen.engine or "none, it does NOT START", chosen.why
@@ -218,8 +237,6 @@ def explain(path, folder):
             print(f"Context:       up to {citron.largest_context(files)} tokens fit in the free memory now. With more it runs on llama.cpp")
         if found:
             print(f"Lookup table:  {found.removeprefix('its lookup table is ')}")
-        if nemochonk.is_it([path]) and not chosen.engine:
-            print("Note:          a real launch first moves idle apps to swap, which can free a little more memory")
         for other in turn.others():
             print(f"Note:          {other} is loaded now and counts as used memory. Unload it, then ask again")
         print(f"Drafter:       {drafter(path, engine)}")

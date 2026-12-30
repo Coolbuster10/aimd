@@ -52,6 +52,10 @@ if "fail" in os.environ["DO"]:
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        text = json.dumps({"choices": [{"message": {"content": "" if "mute" in os.environ["DO"] else "Hello"}}]}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(text))); self.end_headers(); self.wfile.write(text)
     def log_message(self, *_): pass
 server = http.server.HTTPServer(("127.0.0.1", int(args[args.index("--listen") + 1].rpartition(":")[2])), Handler)
 if "crash" in os.environ["DO"]:
@@ -150,6 +154,9 @@ class Memory(unittest.TestCase):
     MEASURED = {32000: 16818, 65536: 16413, 131072: 18024, 142336: 19218}
 
     def setUp(self):
+        patch = mock.patch.object(config, "read", lambda: {})  # not the owner's own settings
+        patch.start()
+        self.addCleanup(patch.stop)
         folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, folder)
         self.files = [os.path.join(folder, str(size)) for size in self.FILES]
@@ -297,9 +304,10 @@ class Launch(unittest.TestCase):
             citron.available, real = (lambda: free), citron.available
             self.addCleanup(setattr, citron, "available", real)
             files = [self.model, self.drafter]
-            citron.check_memory(files, largest, "")
-            with self.assertRaises(citron.No):
-                citron.check_memory(files, largest + 1024, "")
+            with mock.patch.object(config, "read", lambda: {}):
+                citron.check_memory(files, largest, "")
+                with self.assertRaises(citron.No):
+                    citron.check_memory(files, largest + 1024, "")
 
     def test_a_size_set_in_unsloth_is_told_from_auto(self):
         _, err, _ = self.finish(self.start([*self.args, "-c", "142336", "--fit-ctx", "142336"], free=6 << 30))
@@ -371,6 +379,60 @@ class Launch(unittest.TestCase):
         shown = self.notifications()
         self.assertIn("-- my model runs on slower llama.cpp: Citron failed before it was ready", shown)
         self.assertNotIn("runs on Citron", shown)
+
+    def updated(self, phase="trial"):
+        """The model was updated: the file with the usual name is the new one, or will be. Returns how to see which version a file is."""
+        old, new = self.model + f".{COMMAND}-old", self.model + f".{COMMAND}-new"
+        shutil.copy(self.model, old if phase == "trial" else new)
+        for path, time_ns in ((self.model, 2 if phase == "trial" else 1), (old, 1), (new, 2)):
+            if os.path.exists(path):
+                os.utime(path, ns=(time_ns, time_ns))
+        folder = os.path.join(self.home, ".local/state", COMMAND)
+        os.makedirs(folder)
+        with open(os.path.join(folder, "updates.json"), "w") as file:
+            json.dump({"updates": {self.model: {"phase": phase, "tries": 0, "files": [[self.model, "-", 1, "0" * 64]]}}}, file)
+
+        def now():
+            with open(os.path.join(folder, "updates.json")) as file:
+                return os.stat(self.model).st_mtime_ns, [os.path.exists(path) for path in (old, new)], [entry["phase"] for entry in json.load(file)["updates"].values()]
+        return now
+
+    def served(self, do=""):
+        process = self.start(do=do)
+        self.wait_until_ready()
+        time.sleep(0.5)
+        process.terminate()
+        return self.finish(process)
+
+    def test_an_updated_model_that_answers_replaces_the_old_version(self):
+        now = self.updated()
+        self.served()
+        self.assertEqual(now(), (2, [False, False], []))
+
+    def test_a_finished_download_is_put_in_place_before_loading(self):
+        now = self.updated("ready")
+        self.served()
+        self.assertEqual(now(), (2, [False, False], []))
+
+    def test_an_updated_model_that_cannot_be_loaded_gives_way_to_the_old_version(self):
+        now = self.updated()
+        engines, err, status = self.finish(self.start(do="fail"))
+        self.assertEqual([next(iter(engine)) for engine in engines], ["citron", "citron", "core"])  # the new version, then the old one
+        self.assertEqual((now(), status), ((1, [False, False], []), 0))
+        self.assertIn("the new version did not work, the old one is back", self.notifications())
+
+    def test_an_updated_model_that_says_nothing_gives_way_at_the_next_start(self):
+        now = self.updated()
+        self.served("mute")
+        self.assertEqual(now(), (2, [True, False], ["bad"]))
+        self.served()
+        self.assertEqual(now(), (1, [False, False], []))
+
+    def test_an_updated_model_on_llama_cpp(self):
+        now = self.updated()
+        self.settings()
+        self.finish(self.start())  # this stand-in ends at once, before it is ready
+        self.assertEqual(now(), (1, [False, False], []))
 
     def test_no_second_model_on_top_of_memory_that_is_still_in_use(self):
         (engine,), err, status = self.finish(self.start(do="fail leak"))

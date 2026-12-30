@@ -17,6 +17,9 @@ RELIEVE_AGAIN = 15  # seconds between two tries
 AGAIN = 1 << 29  # this much above the limit, a warning may come again
 MARGIN = 256 << 20  # other programs' windows come and go
 PR_SET_PDEATHSIG = 1
+NO_MEMORY = "not enough memory"
+
+on_ready = []  # what else to do when an engine is ready
 
 
 def die_with_the_router():
@@ -120,6 +123,8 @@ def run(command, port, env, when_ready, least=0, alongside=None, warn=0, relieve
         time.sleep(0 if ready else every)
     if ready:
         when_ready()
+        for do in on_ready:
+            do()
     while least and engine.poll() is None:
         short_of_memory()
         time.sleep(every)
@@ -129,7 +134,7 @@ def run(command, port, env, when_ready, least=0, alongside=None, warn=0, relieve
             notify.fixed(model, "memory", "stopped")
             notify.news(f"{model} was unloaded")
         sys.exit(0)
-    how = "not enough memory" if low else f"exit code {status}" if status >= 0 else f"stopped by {signal.Signals(-status).name}"
+    how = NO_MEMORY if low else f"exit code {status}" if status >= 0 else f"stopped by {signal.Signals(-status).name}"
     if ready:
         if not low:
             notify.problem("stopped", model, f"{model} stopped unexpectedly: {how}")

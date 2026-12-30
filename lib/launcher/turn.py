@@ -3,6 +3,7 @@
 The router locks a file for as long as the model runs. The engine inherits the lock, so it lasts until that has ended too, also
 if the router is killed. Models that were not started by the router hold no lock and are found among the owner's processes.
 """
+import contextlib
 import fcntl
 import os
 import sys
@@ -58,11 +59,15 @@ def locked(file):
     return True
 
 
-def take():
-    """Returns when no other model is loaded and its memory is free. Busy if one stays."""
+def lock():
     path = os.path.join(os.path.dirname(notify.place("model")), "model.lock")
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    file = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    return path
+
+
+def take():
+    """Returns when no other model is loaded and its memory is free. Busy if one stays."""
+    file = os.open(lock(), os.O_RDWR | os.O_CREAT, 0o600)
     end, mine, told = time.monotonic() + PATIENCE, False, False
     while not (mine := mine or locked(file)) or others():
         if not told:
@@ -82,6 +87,20 @@ def take():
         before, used = used, gpu.used()
         if before - used < CHANGE:
             break
+
+
+def give_back():
+    """For another start in the same process, after its engine has ended."""
+    while held:
+        os.close(held.pop())
+
+
+@contextlib.contextmanager
+def nothing_loaded():
+    """Yields whether no chat model is loaded. If so, none can start meanwhile."""
+    path = lock()
+    with open(path, "w", encoding="ascii") as file:
+        yield locked(file) and not others()
 
 
 def who():

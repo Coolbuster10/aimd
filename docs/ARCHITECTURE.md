@@ -158,6 +158,20 @@ takes 10 microseconds). An app that takes 2 GiB a second gets 40 MiB between two
 made-up numbers). Unsloth's Auto then means the largest context that fits. If the graphics memory limit allows less than the free memory does, the reason
 names the limit that would be needed.
 
+## Model updates
+
+`update.py`. What is under way is in `~/.local/state/aimd/updates.json`, so every step can be interrupted: download, ready, swapping, trial, then nothing.
+
+- **Is there a new version?** The uploader's repository is the one that has a file of the same name. Its list of files gives each SHA-256 without a download.
+- **Did the lookup table change?** The uploader's file has another header than ours. AIMD reads that header (a part of the file) and hashes it together with our
+  table. If that gives the uploader's SHA-256, the table is the same.
+- **Which engine?** The header is written into a file with a hole for the weights, and the engine checks that as it checks a real one (`--check`).
+- **Swap:** two renames for each file, while the router's lock (`turn.py`) keeps every model from starting. A download that finishes while a model is loaded is
+  put in place by the next launch.
+- **Trial:** for the first launches the router watches the engine also where it normally gives its place to Unsloth's build. If the engine fails before it is
+  ready, the old files come back and the same launch goes on with them. Too little memory does not count as a failure. Three starts without an answer do.
+- **The units** are `aimd-updates.timer` and `.service`. Exit status 75 means "later", and systemd starts the check again after 30 minutes.
+
 ## Environment
 
 Unsloth puts the AIMD folder first in `LD_LIBRARY_PATH`, which beats the path stored inside a llama.cpp binary. The

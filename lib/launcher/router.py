@@ -1,11 +1,12 @@
 """Picks an engine for one launch and becomes it."""
+import contextlib
 import os
 import sys
 import threading
 import time
 import typing
 
-from . import child, citron, config, core, gguf, loading, memory, needs, nemochonk, notify, reclaim, status, table, turn
+from . import child, citron, config, core, gguf, loading, memory, needs, nemochonk, notify, reclaim, status, table, turn, update
 from .name import COMMAND, NAME
 
 PROBES = {"-h", "--help", "--usage", "--version", "--list-devices"}
@@ -200,7 +201,7 @@ def stop(model, why):
 
 
 def run_nemochonk_on_core(args, files, chosen):
-    """With its own rule and its own watch over the memory, and end with it."""
+    """With its own rule and its own watch over the memory, and end with it. Returns why it was not ready."""
     model, ready, mode = name(args, files), threading.Event(), memory.mode()
     say(chosen.command, files, CORE, chosen.why)
     if chosen.instead:
@@ -220,7 +221,7 @@ def run_nemochonk_on_core(args, files, chosen):
                             help_loading, mode.core_warn, model=model, every=mode.every, patience=mode.patience)
     except OSError as error:
         failure = str(error)
-    stop(model, failure)
+    return failure
 
 
 def main(args, folder):
@@ -240,6 +241,24 @@ def main(args, folder):
     os.execve(server, [server, *args], core.environment(os.environ))
 
 
+def updated(args, files):
+    """The model if it was updated and has not answered yet, else None. An update never keeps a model from loading."""
+    try:
+        path = update.before_launch(files)
+    except (update.Problem, OSError, ValueError, LookupError) as error:
+        print(f"{COMMAND}: the update of this model does not go on: {error}", file=sys.stderr, flush=True)
+        path = None
+    child.on_ready[:] = [lambda: update.try_out(path, port(args) or 8080, api_key(args))] if path else []
+    return path
+
+
+def api_key(args):
+    for key_file in values(args, {"--api-key-file"})[-1:]:
+        with contextlib.suppress(OSError, IndexError), open(key_file, encoding="utf-8") as file:
+            return file.read().split()[0]
+    return (values(args, {"--api-key"}) or [""])[-1].partition(",")[0]
+
+
 def start(args, files, folder):
     """Run the model on the best engine that works. Returns the arguments for Unsloth's own build if it is that one's turn."""
     chat, model = not NO_CHAT.intersection(args), name(args, files)
@@ -250,6 +269,16 @@ def start(args, files, folder):
             notify.problem("busy", model, f"{model} did not start: {str(busy).partition('. ')[0]}")
             sys.exit(f"{COMMAND}: {model} did not start: {busy}")
         notify.fixed(model, "busy")
+    asked, trial = (args, files, folder), updated(args, files) if chat else None
+
+    def bad(failure):
+        """An updated model that cannot be loaded gives way to its old version. Too little memory is not its fault."""
+        if not trial or child.NO_MEMORY in failure:
+            return False
+        update.failed(trial, failure)
+        turn.give_back()
+        return True
+
     args, files, found = with_table(args, files, folder)
     if found:
         print(f"{COMMAND}: {found}", file=sys.stderr, flush=True)
@@ -260,10 +289,15 @@ def start(args, files, folder):
     if chosen.engine is None:
         stop(model, chosen.why)
     if nemo and chosen.engine == CORE:
-        run_nemochonk_on_core(args, files, chosen)
+        failure = run_nemochonk_on_core(args, files, chosen)
+        if bad(failure):
+            return start(*asked)
+        stop(model, failure)
     reason = chosen.why
     if chosen.engine != CORE:
         reason = run_special(args, files, chosen)
+        if bad(reason):
+            return start(*asked)
         missing = "" if nemo else citron.too_large_for_core(files, memory.mode().least)
         if nemo or missing:
             stop(model, reason + (f". {missing}" if missing else ""))
@@ -298,7 +332,14 @@ def start(args, files, folder):
         # An option it does not know ends it at once, before it loads anything. Unsloth's own build knows them all.
         failure = child.run([core.server(patched), *args], port(args), core.environment(os.environ, patched),
                             lambda: notify.fixed(model, "patched"), model=model)
+        if bad(failure):
+            return start(*asked)
         reason = f"the patched build failed before it was ready ({failure}) and its memory is free again"
         notify.problem("patched", model, f"{model} runs on Unsloth's llama.cpp: the patched build failed")
     say(args, files, CORE, reason)
+    if trial:  # to see whether it works. Otherwise Unsloth's build takes the place of this process
+        failure = child.run([core.server(), *args], port(args) or 8080, core.environment(os.environ), lambda: None, model=model)
+        if bad(failure):
+            return start(*asked)
+        stop(model, failure)
     return args

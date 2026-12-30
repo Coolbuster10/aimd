@@ -150,6 +150,8 @@ They are in `~/.local/share/aimd/bin`.
 | `aimd explain FILE` | which engine would run this model right now, and why. It takes the same steps as a real launch |
 | `aimd link FILE` | puts a Qwen4 whose second file is missing together, so that Unsloth can load it |
 | `aimd build qwen4` | downloads and builds an engine. Also `nemochonk` and `muse`. Needed again after an update of Ruby |
+| `aimd models update` | looks for new versions of your models now, and asks before it downloads one. See [model updates](#model-updates) |
+| `aimd updates on` | the same once a week, with a notification. Off unless you turn it on |
 | `aimd drafter` | downloads and converts the drafter for Qwen4. Asks first |
 | `aimd rollback` | goes back to the llama.cpp used before |
 | `aimd notify off` | no notifications. `problems` is the default, `all` shows everything |
@@ -174,10 +176,20 @@ A context that you set in Unsloth is used exactly if it fits. If the graphics me
 
 **The risk of `full`:** graphics memory cannot be moved to swap. If another app suddenly needs a lot, AIMD stops the model so that the computer does not freeze, and the answer in progress is lost. Close other apps first.
 
+### Model updates
+
+`aimd updates on` turns on a weekly look for new versions, with a systemd timer of your user. Nothing keeps running in between. `./install --updates` does the same.
+
+- **What is compared:** models and lookup tables from [ISTA-DASLab](https://huggingface.co/ISTA-DASLab) that are in your model folders under the name they have there, by SHA-256. Each file is read once. Models that Unsloth downloaded into the Hugging Face cache are left to Unsloth. Offline, or without the drive, nothing happens.
+- **You decide:** a notification names the model, the size and whether it keeps its fast engine, with the buttons *Update* and *Later*. AIMD reads only the header of the new file before that. An unanswered notification goes away after 8 hours and comes back with the next weekly look.
+- **The update:** the download needs room for a second copy, goes on after an interruption, and is checked by SHA-256. It takes the old file's place under the same name when no model is loaded. Unsloth never lists two versions.
+- **If it does not work:** the old version stays as a hidden file (`.aimd-old`) until the new one has loaded and answered once. AIMD asks it for a few words right after loading. If it cannot be loaded or says nothing, the old version comes back and that new version is not offered again.
+- **A lookup table** (about 22 GB) is only replaced if the table itself changed, not just its header. Models that link to the same file get the new one too, and the notification names them.
+
 ## Uninstall
 
 1. **First clear the custom llama.cpp folder in Unsloth.** Otherwise no model loads.
-2. Run `~/.local/share/aimd/install --uninstall`. It removes AIMD, its settings, the engines it built and the drafter it downloaded. Your models stay.
+2. Run `~/.local/share/aimd/install --uninstall`. It removes AIMD, its settings, its weekly timer, the engines it built and the drafter it downloaded. Your models stay.
 3. If you raised the graphics memory limit, [undo that](#before-you-install-the-graphics-memory-limit) too.
 
 To update, run `git pull` and `./install` again. To switch AIMD off for a while, only do step 1.

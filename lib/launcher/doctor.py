@@ -3,7 +3,7 @@ import os
 import re
 import subprocess
 
-from . import citron, config, core, engines, gguf, gpu, memory as memory_modes, needs, nemochonk, unsloth
+from . import citron, config, core, engines, gguf, gpu, memory as memory_modes, needs, nemochonk, unsloth, update
 from .name import NAME
 
 ROOM = 16 << 30  # what Qwen4 and Muse need, besides what stays free for the laptop
@@ -157,6 +157,13 @@ def build_tools():
     return "all there" if wanted else "not needed"
 
 
+def model_updates(folder):
+    try:
+        return update.health(folder)
+    except update.Problem as problem:
+        raise Problem(str(problem)) from None
+
+
 def unsloth_setting(folder):
     try:
         chosen = unsloth.llama_folder()
@@ -220,7 +227,7 @@ def main(folder):
     """Prints one line per check. Returns 1 if there is a problem."""
     checks = ((f"{NAME} settings", settings), ("Graphics chip", graphics_card), ("Graphics memory", graphics_memory), ("Free memory", memory),
               ("Unsloth's llama.cpp", unsloths_build), ("Patched llama.cpp", patched_build), ("Citron", citron_engine), ("NemoChonk engine", nemochonk_engine),
-              ("Ruby", ruby), ("Build tools", build_tools), ("Unsloth's setting", lambda: unsloth_setting(folder)))
+              ("Ruby", ruby), ("Build tools", build_tools), ("Model updates", lambda: model_updates(os.path.dirname(folder))), ("Unsloth's setting", lambda: unsloth_setting(folder)))
     failed, off = 0, False
     for name, check in checks:
         try:
