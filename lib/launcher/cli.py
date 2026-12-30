@@ -2,16 +2,16 @@
 import os
 import sys
 
-from . import citron, config, core, doctor, drafter as qwen4_drafter, engines, gguf, loading, nemochonk, notify, router, status
+from . import citron, config, core, doctor, drafter as qwen4_drafter, engines, gguf, loading, nemochonk, notify, router, status, table, turn
 from .name import COMMAND, NAME
 
-HUB = "~/.cache/huggingface/hub"
 PARTS = {"clip": "image part", "dflash": "drafter"}
 BESIDE = ("dflash-", "mtp-")  # drafters in the model's folder
 
 USAGE = f"""usage: {COMMAND} status         the model that runs now, its engine and context, and the free memory
        {COMMAND} explain FILE   which engine runs this model, and why
        {COMMAND} models         the models on this laptop
+       {COMMAND} link FILE      a Qwen4 whose second file is missing: put it together with links, so that Unsloth can load it
        {COMMAND} doctor         checks everything {NAME} needs, and says how to fix a problem
        {COMMAND} build qwen4|nemochonk|muse  download and build the faster engine for this model, and use it
        {COMMAND} drafter        download and convert the drafter for Qwen4, which makes writing code faster. Asks first
@@ -36,7 +36,9 @@ Settings in {config.PATH}, all optional:
 def main(args, folder):
     try:
         if len(args) == 2 and args[0] == "explain":
-            return explain(args[1])
+            return explain(args[1], folder)
+        if len(args) == 2 and args[0] == "link":
+            return link(args[1], folder)
         if args == ["status"]:
             return status.main()
         if args == ["models"]:
@@ -133,10 +135,6 @@ def changed(version):
     return 0
 
 
-def model_folders():
-    return [os.path.expanduser(f) for f in [HUB, *config.read().get("model_folders", [])]]
-
-
 def size(path):
     """(GiB of the whole model, number of missing files)."""
     files = gguf.shards(path)
@@ -161,12 +159,38 @@ def drafter(path, engine):
     return f"{beside[0]}, if Unsloth passes it on" if beside else "none, unless one is chosen in Unsloth"
 
 
-def explain(path):
+def link(path, folder):
+    """Unsloth does not offer a model that lacks its second file. It does offer links to both, in a folder that the owner adds."""
+    if not citron.is_it([path]):
+        raise ValueError(f"{os.path.basename(path)} is not Qwen4-35B-A3B, so it needs no lookup table")
+    where, extra, note = table.complete(path, folder)
+    if not note:
+        problem = None if citron.table_file(path) else "no model folder has a lookup table that fits. Download the uploader's ngram file"
+        print(f"{COMMAND}: {problem}" if problem else "Nothing to do: this model already has its lookup table.", file=sys.stderr if problem else sys.stdout)
+        return 1 if problem else 0
+    if extra:
+        print(f"Nothing to link: {note}, and {NAME} passes it on by itself.")
+        return 0
+    print(f"Linked: {where}\nNow {note}\nIn Unsloth, add this model folder once: {os.path.join(folder, table.FOLDER)}")
+    return 0
+
+
+def as_unsloth(path):
+    """The options that decide which engine runs a model, as far as they are known before Unsloth starts it."""
+    folder = os.path.dirname(os.path.abspath(path))
+    images = [os.path.join(folder, name) for name in sorted(os.listdir(folder)) if name.startswith("mmproj") and name.endswith(".gguf")]
+    return ["--model", path, "--ctx-size", "4096" if citron.is_it([path]) else "0", "--spec-type", "none", *(["--mmproj", images[0]] if images else [])]
+
+
+def explain(path, folder):
     header = gguf.Header(path)
     meta = header.metadata
     architecture = str(meta.get("general.architecture", "unknown"))
     gib, missing = size(path)
-    engine, reason = router.choose(path)
+    # The same steps as in a real launch.
+    args, files, found = router.with_table(as_unsloth(path), gguf.shards(path), folder)
+    chosen = router.plan(args, files)
+    engine, reason = chosen.engine or "none, it does NOT START", chosen.why
     print(f"File:          {os.path.basename(path)}")
     print(f"Name:          {meta.get('general.name', 'not given')}")
     print(f"Architecture:  {architecture}")
@@ -178,24 +202,27 @@ def explain(path):
         print(f"Engine:        none, this is a {PARTS[architecture]} used together with a model")
     else:
         print(f"Engine:        {engine}\nWhy:           {reason}")
+        if engine == citron.NAME:
+            files = [value for option in ("--model", "--draft", "--mmproj") for value in router.values(chosen.command, {option})]
+            print(f"Context:       up to {citron.largest_context(files)} tokens fit in the free memory now. With more it runs on llama.cpp")
+        if found:
+            print(f"Lookup table:  {found.removeprefix('its lookup table is ')}")
+        if nemochonk.is_it([path]) and not chosen.engine:
+            print("Note:          a real launch first moves idle apps to swap, which can free a little more memory")
+        for other in turn.others():
+            print(f"Note:          {other} is loaded now and counts as used memory. Unload it, then ask again")
         print(f"Drafter:       {drafter(path, engine)}")
         _, why = core.build_for([path])
         print("llama.cpp:     " + (f"Unsloth's own: {why}" if why else "patched") + (", if Citron cannot run it" if engine != router.CORE else ""))
-        if nemochonk.is_it([path]):
-            try:
-                print(f"First choice:  the {nemochonk.ENGINE} ({os.path.dirname(os.path.dirname(nemochonk.engine()))}), with enough free memory and photos off")
-            except nemochonk.No as no:
-                print(f"First choice:  llama.cpp. The {nemochonk.ENGINE}: {no}")
-            print(f"Loading:       some expert layers stay on the CPU, with a rule of its own. Photos: {'on' if config.read().get('nemochonk_photos') else 'off'}")
-        table = loading.table_on_disk(gguf.shards(path))
-        if table:
-            print(f"Loading:       its {table / 2**30:.1f} GiB lookup table stays on disk")
+        kept = loading.table_on_disk(files if found else router.there(gguf.shards(path)))
+        if kept:
+            print(f"Loading:       its {kept / 2**30:.1f} GiB lookup table stays on disk")
     return 0
 
 
 def models():
     seen = set()
-    for folder in model_folders():
+    for folder in config.model_folders():
         if not os.path.isdir(folder):
             print(f"{COMMAND}: no such folder: {folder}", file=sys.stderr)
             continue
@@ -215,6 +242,13 @@ def models():
     return 0
 
 
+def made_for(path):
+    """The engine for this model if there is enough free memory. `explain` looks more closely."""
+    if citron.is_it([path]) and config.path("citron"):
+        return citron.NAME
+    return nemochonk.ENGINE if nemochonk.is_it([path]) and config.path("nemochonk_engine") else router.CORE
+
+
 def show(path):
     try:
         architecture = str(gguf.Header(path, tensors=False).metadata.get("general.architecture", "unknown"))
@@ -222,5 +256,5 @@ def show(path):
     except (OSError, gguf.BadModel) as error:
         print(f"  cannot read  {os.path.basename(path)}: {error}")
         return
-    use = PARTS.get(architecture) or router.choose(path)[0]
+    use = PARTS.get(architecture) or made_for(path)
     print(f"{gib:6.1f} GiB  {architecture:<13} {use:<22} {os.path.basename(path)}" + ("  (files missing)" if missing else ""))

@@ -14,11 +14,14 @@ from test_loading import text
 from test_router import PATCHED, ROOT
 
 sys.path.insert(0, os.path.join(ROOT, "lib"))
-from launcher import child, nemochonk, reclaim, router
+import stand_in
+from launcher import child, nemochonk, needs, reclaim, router
 from launcher.name import COMMAND
 
 SETTINGS = f".config/{COMMAND}/config.json"
 MIB = 1 << 20
+SIZE = 28141301344  # of the file that everything was measured with
+ENGINE_SIZE, PER_TOKEN = 25354 << 20, 5280  # as measured with it
 LAYERS = [3, 4, 5, 7, 8, 9, 10, 12, 13, 14]  # not every layer has experts
 STAYS = '#!/usr/bin/python3 -I\nimport time\nprint("up", flush=True)\ntime.sleep(60)\n'
 
@@ -32,51 +35,45 @@ class Nemochonk(unittest.TestCase):
         with open(os.path.join(self.core, "llama-server"), "w") as file:
             file.write(PATCHED.replace('"patched"', '"args"'))
 
-    def model(self, name, architecture="nemochonk", size=nemochonk.SIZE, kind=0, table=30, **changes):
-        path = os.path.join(self.home, name)
-        tensors = ["token_embd.weight", *(f"blk.{layer}.ffn_{part}_exps.weight" for layer in LAYERS for part in ("up", "down")), "rest"]
-        others = nemochonk.TENSORS - len(tensors)  # small ones, all at the place of the last
-        with open(path, "wb") as file:
-            values = {**nemochonk.DIMENSIONS, **changes}
-            file.write(b"GGUF" + struct.pack("<IQQ", 3, len(tensors) + others, 1 + len(values)))
-            file.write(text("general.architecture") + struct.pack("<I", 8) + text(architecture))
-            for key, value in values.items():
-                form, packed = {str: (8, text), bool: (7, lambda v: struct.pack("<?", v)), int: (4, lambda v: struct.pack("<I", v)),
-                                float: (6, lambda v: struct.pack("<f", v))}[type(value)]
-                file.write(text(f"{architecture}.{key}") + struct.pack("<I", form) + packed(value))
-            for number, tensor in enumerate(tensors):
-                file.write(text(tensor) + struct.pack("<IQIQ", 1, 4, kind if number else table, number * 400 * MIB))
-            for number in range(others):
-                file.write(text(f"other.{number}") + struct.pack("<IQIQ", 1, 4, 0, (len(tensors) - 1) * 400 * MIB))
-        os.truncate(path, size)
-        return path
+    def model(self, file, architecture="nemochonk", size=SIZE, **changes):
+        path = os.path.join(self.home, file)
+        if architecture != "nemochonk":
+            return stand_in.write(path, {"general.architecture": architecture}, {"w": ([4], "F32", 32)}, size)
+        return stand_in.model(path, architecture, **{"kind": "IQ2_XXS", "size": size, **changes},
+                              lengths=lambda tensor: 400 * MIB if tensor == nemochonk.EMBEDDING or "_exps" in tensor else 32)
 
     def settings(self, **values):
         os.makedirs(os.path.join(self.home, os.path.dirname(SETTINGS)), exist_ok=True)
         with open(os.path.join(self.home, SETTINGS), "w") as file:
             json.dump(values, file)
 
-    def test_only_this_file(self):
-        self.assertTrue(nemochonk.is_it([self.path]))
-        self.assertFalse(nemochonk.is_it([self.model("other.gguf", "nemotron")]))
-        self.assertFalse(nemochonk.is_it([self.model("larger.gguf", size=nemochonk.LARGEST + 1)]))
-        self.assertFalse(nemochonk.is_it([self.model("deeper.gguf", block_count=41)]))
-        self.assertFalse(nemochonk.is_it([self.model("kind.gguf", kind=12)]))
-        self.assertFalse(nemochonk.is_it([self.model("table.gguf", table=8)]))
-        self.assertTrue(nemochonk.is_it([self.model("updated.gguf", size=nemochonk.SIZE - 5 * MIB, kind=18)]))
-        with mock.patch.object(nemochonk, "TENSORS", 1047):
-            self.assertFalse(nemochonk.is_it([self.path]))
-        self.assertFalse(nemochonk.is_it(["/missing.gguf"]))
+    def test_every_version_of_this_model(self):
+        for change in ({}, {"size": SIZE - 5 * MIB, "kind": "IQ3_XXS"}, {"size": 40 << 30, "kind": "IQ4_XS"}, {"name": "Another-Finetune"}):
+            files = [self.model("other-name.gguf", **change)]
+            self.assertTrue(nemochonk.is_it(files), change)
+            nemochonk.check_model(files)
+        for path in (self.model("other.gguf", "nemotron"), self.model("deeper.gguf", block_count=41), "/missing.gguf"):
+            self.assertFalse(nemochonk.is_it([path]))
         self.assertFalse(nemochonk.is_it([]))
+
+    def test_files_that_its_engine_cannot_read(self):
+        for change, why in (({"kind": "Q4_K"}, "tensors of type Q4_K"), ({"kinds": {nemochonk.EMBEDDING: "Q8_0"}}, "only as BF16"),
+                            ({"without": ["blk.3.ffn_up_exps.weight"]}, "lacks blk.3.ffn_up_exps.weight"), ({"shapes": {"output.weight": [3072, 9]}}, "has the shape")):
+            files = [self.model("unfit.gguf", **change)]
+            self.assertTrue(nemochonk.is_it(files))
+            with self.assertRaisesRegex(nemochonk.Unfit, why):
+                nemochonk.check_model(files)
+        with self.assertRaisesRegex(nemochonk.Unfit, "split"):
+            nemochonk.check_model([self.path, self.path])
 
     def test_the_layers_that_stay_on_the_cpu(self):
         gib = 1 << 30
-        self.assertEqual(nemochonk.layers_on_cpu(self.path, 8192, 0, 24.6 * gib), (4, 8))  # block 7 is the fourth with experts
-        self.assertEqual(nemochonk.layers_on_cpu(self.path, 8192, 0, 21 * gib), (8, 13))
-        self.assertEqual(nemochonk.layers_on_cpu(self.path, 8192, 0, 27.6 * gib), (0, 0))
-        self.assertEqual(nemochonk.layers_on_cpu(self.path, 8192, 3 * gib, 23 * gib), (10, 15))
+        self.assertEqual(nemochonk.layers_on_cpu([self.path], 8192, 0, 24.6 * gib), (4, 8))  # block 7 is the fourth with experts
+        self.assertEqual(nemochonk.layers_on_cpu([self.path], 8192, 0, 21 * gib), (8, 13))
+        self.assertEqual(nemochonk.layers_on_cpu([self.path], 8192, 0, 27.6 * gib), (0, 0))
+        self.assertEqual(nemochonk.layers_on_cpu([self.path], 8192, 3 * gib, 23 * gib), (10, 15))
         with self.assertRaises(nemochonk.No):
-            nemochonk.layers_on_cpu(self.path, 8192, 0, 10 * gib)
+            nemochonk.layers_on_cpu([self.path], 8192, 0, 3 * gib)
 
     def test_open_apps_push_more_layers_to_the_cpu(self):
         counts = []
@@ -130,11 +127,17 @@ class Nemochonk(unittest.TestCase):
             with open(os.path.join(self.home, SETTINGS)) as file:
                 self.assertIs(json.load(file)["nemochonk_engine_on" if switch == "engine" else f"nemochonk_{switch}"], value)
 
-    def engine(self, folder="engine"):
+    def engine(self, folder="engine", unfit=""):
         path = os.path.join(self.home, folder, "bin")
         os.makedirs(path)
         with open(os.path.join(path, "nemochonk"), "w") as file:
-            file.write("#!/bin/sh\n")
+            file.write(f"""#!/usr/bin/python3 -I
+import json, os, sys
+size = os.path.getsize(sys.argv[sys.argv.index("--model") + 1])
+context = int(sys.argv[sys.argv.index("--context-size") + 1])
+{'sys.exit("nemochonk: ' + unfit + '")' if unfit else ''}
+print(json.dumps({{"gpu_bytes": {ENGINE_SIZE - SIZE} + size + context * {PER_TOKEN}, "bytes_per_token": {PER_TOKEN}}}))
+""")
         os.chmod(file.name, 0o755)
         return os.path.join(self.home, folder)
 
@@ -145,7 +148,7 @@ class Nemochonk(unittest.TestCase):
               mock.patch.object(nemochonk.gpu, "used", lambda: 0), mock.patch.object(nemochonk, "gpu_limit", lambda: limit << 30),
               mock.patch.object(nemochonk.citron, "available", lambda: round(available * 2**30))):
             try:
-                return nemochonk.engine_command(["-m", self.path, "--port", "7", *args], 65536, photos, drafter, ngram)
+                return nemochonk.engine_command(["-m", self.path, "--port", "7", *args], [self.path], 65536, photos, drafter, ngram)
             except nemochonk.No as no:
                 return str(no)
 
@@ -165,17 +168,17 @@ class Nemochonk(unittest.TestCase):
 
     def test_an_updated_file_needs_as_much_more_as_it_is_larger(self):
         there = {"nemochonk_engine": self.engine()}
-        needed = (nemochonk.ENGINE_SIZE + nemochonk.ENGINE_ITSELF + nemochonk.ENGINE_SPARE + 65536 * nemochonk.ENGINE_PER_TOKEN) / 2**30
+        needed = (ENGINE_SIZE + nemochonk.ENGINE_ITSELF + nemochonk.ENGINE_SPARE + 65536 * PER_TOKEN) / 2**30
         self.assertIn("65536", self.asked(available=needed, **there)[0])
-        self.path = self.model("updated.gguf", size=nemochonk.SIZE + 64 * MIB)
+        self.path = self.model("updated.gguf", size=SIZE + 64 * MIB)
         self.assertIn("49152", self.asked(available=needed, **there)[0])
         self.assertIn("65536", self.asked(available=needed + 0.0625, **there)[0])
 
     def test_the_engine_gets_the_largest_context_that_fits(self):
         there = {"nemochonk_engine": self.engine()}
-        fixed = nemochonk.ENGINE_SIZE + nemochonk.ENGINE_ITSELF + nemochonk.ENGINE_SPARE
+        fixed = ENGINE_SIZE + nemochonk.ENGINE_ITSELF + nemochonk.ENGINE_SPARE
         for room, context in ((65536, "65536"), (65535, "49152"), (40000, "32768"), (32767, None)):
-            got = self.asked(available=(fixed + room * nemochonk.ENGINE_PER_TOKEN) / 2**30, **there)
+            got = self.asked(available=(fixed + room * PER_TOKEN) / 2**30, **there)
             if context:
                 self.assertEqual(got[0][got[0].index("--context-size") + 1], context)
                 self.assertIn(f"context {context}" + ("" if room == 65536 else " because 65536 does not fit"), got[2])
@@ -194,11 +197,37 @@ class Nemochonk(unittest.TestCase):
         for unknown in ('{"reasoning_effort": "medium"}', '{"other": 1}', "[]", "{"):
             self.assertIn("chat template", self.asked("--chat-template-kwargs", unknown, **there))
 
-    def test_llama_cpp_runs_it_if_the_engine_fails(self):
-        tried = []
-        with (mock.patch.object(nemochonk, "engine_command", lambda *_: (["engine"], 7, "note")), mock.patch.object(router, "say"),
-              mock.patch.object(router.child, "run", lambda command, *_, **__: tried.append(command) or "exit code 1")):
-            self.assertIn("failed before it was ready (exit code 1)", router.made_for_it([], [self.path], 65536, [], None, True)[1])
+    def planned(self, available=30, limit=27, ram=31, **settings):
+        with (mock.patch.object(router.config, "read", lambda: settings), mock.patch.object(nemochonk.citron, "check_gpu", lambda: None),
+              mock.patch.object(nemochonk.gpu, "used", lambda: 0), mock.patch.object(nemochonk, "gpu_limit", lambda: limit << 30),
+              mock.patch.object(needs, "ram", lambda: ram << 30), mock.patch.object(nemochonk.citron, "available", lambda: round(available * 2**30))):
+            return router.plan(["-m", self.path, "--port", "7"], [self.path])
+
+    def test_what_a_launch_does(self):
+        good, bad = self.engine(), self.engine("unfit", "its template differs")
+        self.assertEqual(self.planned(nemochonk_engine=good).engine, nemochonk.ENGINE)
+        short = self.planned(available=25, nemochonk_engine=good)  # the owner wants a message then, and not llama.cpp
+        self.assertEqual(short.engine, None)
+        self.assertIn("GiB of memory is missing", short.why)
+        off = self.planned(available=25, nemochonk_engine=good, nemochonk_engine_on=False)
+        self.assertEqual((off.engine, off.instead), (router.CORE, False))
+        self.assertEqual((self.planned().engine, self.planned().instead), (router.CORE, False))  # not installed
+        unfit = self.planned(nemochonk_engine=bad)
+        self.assertEqual((unfit.engine, unfit.instead), (router.CORE, True))
+        self.assertIn("not the NemoChonk engine: its template differs; ", unfit.why)
+        full = self.planned(available=27, nemochonk_engine=bad)
+        self.assertEqual(full.engine, None)
+        self.assertRegex(full.why, "its template differs. .* missing for slower llama.cpp too")
+        self.path = self.model("NemoChonk.gguf", size=40 << 30, kind="IQ4_XS")
+        for folder in (good, bad):
+            large = self.planned(nemochonk_engine=folder)
+            self.assertEqual(large.engine, None)
+            self.assertIn("too large for this computer", large.why)
+
+    def test_a_failing_engine_starts_nothing_else(self):
+        tried, chosen = [], router.Plan(nemochonk.ENGINE, "note", ["engine"], 7)
+        with (mock.patch.object(router, "say"), mock.patch.object(router.child, "run", lambda command, *_, **__: tried.append(command) or "exit code 1")):
+            self.assertIn("failed before it was ready (exit code 1)", router.run_special([], [self.path], chosen))
         self.assertEqual(tried, [["engine"]])
 
     def test_too_little_memory_stops_the_model(self):

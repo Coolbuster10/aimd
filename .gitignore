@@ -1,5 +1,6 @@
 __pycache__/
 engines/
+linked/
 bin/*
 !bin/cli
 !bin/llama-server

@@ -4,7 +4,6 @@ import os
 import shutil
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
@@ -17,7 +16,8 @@ from launcher.name import COMMAND, NAME
 
 SETTINGS = f".config/{COMMAND}/config.json"
 
-from launcher import citron, gguf
+import stand_in
+from launcher import citron, table
 
 with open(os.path.join(ROOT, "test", "launches-qwen4.json"), encoding="utf-8") as file:
     LAUNCHES = json.load(file)
@@ -39,8 +39,11 @@ print(json.dumps({"core": sys.argv[1:], "pid": os.getpid()}))
 ENGINE = """#!/usr/bin/python3 -I
 import http.server, json, os, sys, threading, time
 args = sys.argv[1:]
-print(json.dumps({"citron": args, "pid": os.getpid(), "libraries": os.environ.get("LD_LIBRARY_PATH")}), flush=True)
+if "--check" not in args:
+    print(json.dumps({"citron": args, "pid": os.getpid(), "libraries": os.environ.get("LD_LIBRARY_PATH")}), flush=True)
 card = os.environ["CARD"]
+if "--check" in args:
+    sys.exit("its chat format is another one. Details" if "unfit" in os.environ["DO"] or "drafter" in os.environ["DO"] and "--draft" in args else 0)
 if "leak" in os.environ["DO"]:
     open(card, "w").write(str(9 << 30))
 if "fail" in os.environ["DO"]:
@@ -54,22 +57,6 @@ if "crash" in os.environ["DO"]:
     threading.Timer(1, lambda: os.kill(os.getpid(), 11)).start()
 server.serve_forever()
 """
-
-
-def write_model(path, architecture="qwen4exp", dimensions=citron.DIMENSIONS, kind=8, tensor="w", size=0):
-    def string(text):
-        return struct.pack("<Q", len(text)) + text.encode()
-
-    values = {"general.architecture": architecture, **{f"{architecture}.{k}": v for k, v in dimensions.items()}}
-    with open(path, "wb") as file:
-        file.write(b"GGUF" + struct.pack("<IQQ", 3, 1, len(values)))
-        for key, value in values.items():
-            form = {str: 8, int: 4, float: 6}[type(value)]
-            file.write(string(key) + struct.pack("<I", form))
-            file.write(string(value) if form == 8 else struct.pack("<I" if form == 4 else "<f", value))
-        file.write(string(tensor) + struct.pack("<IQIQ", 1, 4, kind, 0) + bytes(64))
-    if size:
-        os.truncate(path, size)  # sparse, takes no space
 
 
 class Options(unittest.TestCase):
@@ -111,26 +98,49 @@ class Model(unittest.TestCase):
         self.path = os.path.join(tempfile.mkdtemp(), "m.gguf")
         self.addCleanup(shutil.rmtree, os.path.dirname(self.path))
 
-    def why(self, **changes):
-        write_model(self.path, **changes)
+    def why(self, given=None, **changes):
+        stand_in.model(self.path, **changes)
         try:
-            citron.check_model(self.path)
+            citron.check_model(self.path, given)
         except citron.No as no:
             return str(no)
         return None
 
-    def test_only_the_known_shape_is_taken(self):
-        self.assertIsNone(self.why())
-        self.assertIn("not qwen35", self.why(architecture="qwen35"))
-        self.assertIn("block_count is 49", self.why(dimensions={**citron.DIMENSIONS, "block_count": 49}))
-        self.assertIn("new_part is 1", self.why(dimensions={**citron.DIMENSIONS, "new_part": 1}))
-        self.assertIn("is None", self.why(dimensions={}))
-        self.assertIn("Q4_0", self.why(kind=2))
+    def test_every_version_of_the_model_is_taken(self):
+        """Nothing depends on the name, the size or the type of one file."""
+        mtp = {"blk.40.attn_q.weight": [2048, 8192], "blk.40.nextn.eh_proj.weight": [4096, 2048]}
+        lists = {"attention__compress_ratios": [0, 0, 0, 4] * 10 + [4], "attention__recurrent_layers": [True, True, True, False] * 10 + [False]}
+        for change in ({}, {"name": "Another-Finetune"}, {"size": 60 << 30}, {"kind": "Q4_K"}, {"kind": "IQ1_M"}, {"kinds": {table.NAME: "BF16"}},
+                       {"shapes": mtp, "block_count": 41, "nextn_predict_layers": 1, **lists},
+                       {"shapes": mtp, "block_count": 41, "nextn_predict_layers": 1, **lists, "kinds": dict.fromkeys(mtp, "Q4_0")},
+                       {"shapes": {"output_hc_norm.weight": [8192, 1, 1, 1]}}):
+            self.assertIsNone(self.why(**change), change)
+
+    def test_another_size_or_layout_is_not(self):
+        for change, why in (({"block_count": 48}, "block_count is 48, not 40"), ({"new_part": 1}, "new_part is 1"), ({"embedding_length": None}, "is None"),
+                            ({"rope__dimension_sections": [8, 12, 12, 0]}, "dimension_sections"), ({"without": ["blk.7.ffn_norm.weight", "blk.7.attn_q.weight"]}, "lacks blk.7.attn_q.weight"),
+                            ({"shapes": {"blk.3.new.weight": [4]}}, "does not know the tensor blk.3.new.weight"),
+                            ({"shapes": {"output.weight": [2048, 250000]}}, "output.weight has the shape [2048, 250000]"),
+                            ({"kind": "Q4_0"}, "tensors of type Q4_0"), ({"without": [table.NAME]}, "lookup table is missing")):
+            self.assertIn(why, self.why(**change))
+        stand_in.write(self.path, {"general.architecture": "qwen35"}, {"w": ([4], "F32", 32)})
+        self.assertIn("not qwen35", citron.other_model(self.path))
 
     def test_types_that_matter_only_where_the_engine_reads_them(self):
-        for tensor, kind, taken in (("blk.40.attn_q.weight", 2, True), ("blk.39.attn_q.weight", 2, False), ("blk.4.attn_q.weight", 2, False),
-                                    (citron.TABLE, 2, True), (citron.TABLE, 1, False), ("blk.1.ple_conv1d.weight", 1, True), ("blk.1.ple_key.weight", 1, False)):
-            self.assertEqual(self.why(tensor=tensor, kind=kind) is None, taken, (tensor, kind))
+        for tensor, kind, taken in (("blk.39.attn_q.weight", "Q4_0", False), (table.NAME, "Q4_0", True), (table.NAME, "F16", False),
+                                    ("blk.1.ple_conv1d.weight", "F16", True), ("blk.1.ple_key.weight", "F16", False)):
+            self.assertEqual(self.why(kinds={tensor: kind}) is None, taken, (tensor, kind))
+
+    def test_the_three_places_of_the_table(self):
+        self.assertIsNone(self.why())  # inside the only file
+        apart = stand_in.lookup_table(os.path.join(os.path.dirname(self.path), "table.gguf"))
+        self.assertIsNone(self.why(without=[table.NAME], given=apart))
+        self.assertIn("two lookup tables", self.why(given=apart))
+        self.path = os.path.join(os.path.dirname(self.path), "m-00001-of-00002.gguf")
+        stand_in.lookup_table(self.path.replace("00001-", "00002-"))
+        self.assertIsNone(self.why(without=[table.NAME], split=(0, 2)))
+        small = stand_in.lookup_table(apart, shape=[128, 1000])
+        self.assertIn("has the shape [128, 1000]", self.why(without=[table.NAME], given=small))
 
 
 class Memory(unittest.TestCase):
@@ -143,7 +153,7 @@ class Memory(unittest.TestCase):
         self.addCleanup(shutil.rmtree, folder)
         self.files = [os.path.join(folder, str(size)) for size in self.FILES]
         for path, size in zip(self.files, self.FILES):
-            write_model(path, size=size << 20)
+            stand_in.write(path, {}, {"w": ([4], "F32", 32)}, size << 20)
         self.addCleanup(setattr, citron, "available", citron.available)
 
     def fits(self, free, context):
@@ -161,7 +171,7 @@ class Memory(unittest.TestCase):
 
     def test_the_table_inside_a_single_file_stays_on_disk(self):
         with_table = self.files[0] + "-table"
-        write_model(with_table, tensor=citron.TABLE, size=40 << 30)
+        stand_in.lookup_table(with_table)
         for free, context in ((24560, 142336), (17000, 32000)):
             citron.available = lambda: free << 20
             before = self.fits(free, context)
@@ -194,10 +204,10 @@ class Launch(unittest.TestCase):
             with open(os.path.join(self.card, name), "w") as file:
                 file.write(text)
         self.model = os.path.join(self.home, "q-00001-of-00002.gguf")
-        write_model(self.model)
-        write_model(self.model.replace("00001-", "00002-"), dimensions={}, tensor="per_layer_token_embd.weight", size=5 << 30)
+        stand_in.model(self.model, without=[table.NAME], split=(0, 2))
+        stand_in.lookup_table(self.model.replace("00001-", "00002-"))
         self.drafter = os.path.join(self.home, "drafter.gguf")
-        write_model(self.drafter, architecture="dflash", dimensions={})
+        stand_in.write(self.drafter, {"general.architecture": "dflash"}, {"w": ([4], "Q8_0", 32)})
         self.settings(citron="~/citron", drafter="~/drafter.gguf")
         with socket.socket() as free:
             free.bind(("127.0.0.1", 0))
@@ -288,7 +298,7 @@ class Launch(unittest.TestCase):
 
     def test_pictures_need_the_image_file(self):
         image = os.path.join(self.home, "mmproj.gguf")
-        write_model(image, architecture="clip", dimensions={})
+        stand_in.write(image, {"general.architecture": "clip"}, {"w": ([4], "F32", 32)})
         process = self.start([*self.args, "--mmproj", image])
         self.wait_until_ready()
         process.terminate()
@@ -320,7 +330,7 @@ class Launch(unittest.TestCase):
         self.assertEqual((core["pid"], status), (process.pid, 0))
         self.assertTrue(self.gone(engine["pid"]))
         self.assertIn("Citron failed before it was ready (exit code 3) and its memory is free again", err)
-        self.assertIn("5.0 GiB lookup table stays on disk", err)
+        self.assertIn("20.3 GiB lookup table stays on disk", err)
         shown = self.notifications()
         self.assertIn("-- my model runs on slower llama.cpp: Citron failed before it was ready", shown)
         self.assertNotIn("runs on Citron", shown)
@@ -367,7 +377,7 @@ class Launch(unittest.TestCase):
         }
         model = os.path.join(self.home, "Qwen4-27B.gguf")
         for name, (architecture, dimensions) in shapes.items():
-            write_model(model, architecture=architecture, dimensions=dimensions)
+            stand_in.write(model, {"general.architecture": architecture, **{f"{architecture}.{k}": v for k, v in dimensions.items()}}, {"w": ([4], "Q8_0", 32)})
             for extra in ([], ["--model-draft", self.drafter, "--spec-type", "draft-dflash"]):
                 with self.subTest(name, drafter=bool(extra)):
                     args = [model if a == self.model else a for a in self.args] + extra
@@ -376,6 +386,102 @@ class Launch(unittest.TestCase):
                     self.assertEqual(started[0]["core"], args)
                     self.assertIn(f"{NAME} Core (llama.cpp), {'drafter drafter.gguf' if extra else 'no drafter'}; not Citron:", err)
         self.assertEqual(self.notifications(), "")  # llama.cpp is the right engine here, not a fallback
+
+    def shown_once(self, *words):
+        lines = self.notifications().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        for word in words:
+            self.assertIn(word, lines[0])
+
+    def explain(self, path, do="", free=24 << 30):
+        code = DRIVER.replace("router.main(sys.argv[4:], sys.argv[3])", "from launcher import cli; sys.exit(cli.main(sys.argv[4:], sys.argv[3]))")
+        run = subprocess.run([sys.executable, "-c", code, os.path.join(ROOT, "lib"), os.path.join(self.home, "drm"), self.home, "explain", path],
+                             env={**os.environ, "HOME": self.home, "FREE": str(free), "DO": do, "CARD": ""}, capture_output=True, text=True)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        return dict(line.split(":", 1) for line in run.stdout.splitlines())
+
+    def test_a_file_the_engine_cannot_run_goes_to_llama_cpp_with_one_message(self):
+        for change, do, why in (({}, "unfit", "its chat format is another one"), ({"kind": "Q4_0"}, "", "it cannot read tensors of type Q4_0")):
+            stand_in.model(self.model, without=[table.NAME], split=(0, 2), **change)
+            (core,), err, status = self.finish(self.start(do=do))
+            self.assertEqual((list(core)[0], status), ("core", 0))
+            self.assertIn(f"not Citron: {why}", err)
+            self.shown_once("my model runs on slower llama.cpp", why)
+            os.remove(self.shown)
+            os.remove(os.path.join(self.home, COMMAND, "shown.json"))  # the same problem is not shown twice
+            said = self.explain(self.model, do)
+            self.assertIn("Core (llama.cpp)", said["Engine"])
+            self.assertIn(why, said["Why"])
+
+    def test_nothing_starts_if_llama_cpp_has_no_room_either(self):
+        stand_in.model(self.model, without=[table.NAME], split=(0, 2), size=20 << 30)
+        started, err, status = self.finish(self.start(do="unfit", free=21 << 30))
+        self.assertEqual((started, status), ([], 1))
+        self.assertIn("1.3 GiB of memory is missing for slower llama.cpp too", err)
+        self.shown_once("my model did not start", "its chat format is another one")
+        self.assertIn("does NOT START", self.explain(self.model, "unfit", 21 << 30)["Engine"])
+
+    def test_a_drafter_that_does_not_go_with_the_file_is_left_out(self):
+        process = self.start(do="drafter")
+        self.wait_until_ready()
+        process.terminate()
+        (engine,), err, _ = self.finish(process)
+        self.assertNotIn("--draft", engine["citron"])
+        self.assertIn("no drafter: drafter.gguf does not go with this model", err)
+
+    def opened(self, args, do=""):
+        process = self.start(args, do)
+        self.wait_until_ready()
+        process.terminate()
+        (engine,), err, _ = self.finish(process)
+        return engine["citron"], err
+
+    def test_the_first_shard_alone_finds_its_table(self):
+        """ISTA keeps the table in ngram/, and Unsloth may download only the first shard."""
+        os.remove(self.model.replace("00001-", "00002-"))
+        snapshot = os.path.join(self.home, "models/models--ISTA--Q/snapshots/1")
+        model = stand_in.model(os.path.join(snapshot, "q-00001-of-00002.gguf"), without=[table.NAME], split=(0, 2))
+        args = [model if a == self.model else a for a in self.args]
+        (started, err, status) = self.finish(self.start(args))
+        self.assertEqual((started, status), ([], 1))
+        self.shown_once("did not start: its lookup table is missing")
+        self.settings(citron="~/citron", model_folders=["~/models", "~/more"])
+        for wrong in ({"shape": [128, 1000]}, {"kind": "IQ3_S"}, {"size": 1 << 30}):  # another table, a type that is not read, half a download
+            stand_in.lookup_table(os.path.join(self.home, "more/other.gguf"), **wrong)
+            self.assertEqual(self.finish(self.start(args))[0], [], wrong)
+        stand_in.lookup_table(os.path.join(self.home, "more/other.gguf"), "BF16")
+        folder = os.path.join(self.home, "linked/models--ISTA--Q")
+        picture = stand_in.write(os.path.join(snapshot, "mmproj-BF16.gguf"), {"general.architecture": "clip"}, {"w": ([4], "F32", 32)})
+        for at in ("more/other.gguf", os.path.join(snapshot, "ngram/Q-ngram-Q8_0.gguf")):  # its own download goes first
+            if not os.path.exists(os.path.join(self.home, at)):
+                stand_in.lookup_table(at, **{"split.no": 1, "split.count": 2})
+            command, err = self.opened(args)
+            self.assertEqual(command[command.index("--model") + 1], os.path.join(folder, "q-00001-of-00002.gguf"))
+            self.assertNotIn("--ngram", command)
+            self.assertEqual([os.readlink(os.path.join(folder, f"q-0000{n}-of-00002.gguf")) for n in (1, 2)], [model, os.path.join(self.home, at)])
+            self.assertIn(f"its lookup table is {os.path.join(self.home, at)}", err)
+            self.assertIn("ngram" if "ngram" in at else "other.gguf", self.explain(model)["Lookup table"])
+        self.assertEqual(os.readlink(os.path.join(folder, "mmproj-BF16.gguf")), picture)  # Unsloth looks for it next to the model
+        self.assertEqual(sorted(os.listdir(snapshot)), ["mmproj-BF16.gguf", "ngram", "q-00001-of-00002.gguf"])  # nothing is written beside the model
+        (core,), _, _ = self.finish(self.start(args, do="unfit"))
+        self.assertEqual(core["core"][core["core"].index("--model") + 1], os.path.join(folder, "q-00001-of-00002.gguf"))  # llama.cpp gets both too
+        table.remove(self.home)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "linked")))
+        self.assertTrue(os.path.exists(model))
+
+    def test_a_table_in_a_file_of_its_own(self):
+        apart = stand_in.lookup_table(os.path.join(self.home, "engram/table.gguf"))
+        command, _ = self.opened([*self.args, "--ple", apart])
+        self.assertEqual(command[command.index("--ngram") + 1], apart)
+        model = stand_in.model(os.path.join(self.home, "one.gguf"), without=[table.NAME])
+        command, _ = self.opened([model if a == self.model else a for a in self.args])
+        self.assertEqual(command[command.index("--ngram") + 1], apart)  # found in the same folder
+
+    def test_a_table_inside_the_only_file_takes_no_memory(self):
+        model = stand_in.model(os.path.join(self.home, "one.gguf"), name="Fine-tune of someone")
+        command, _ = self.opened([model if a == self.model else a for a in self.args])
+        self.assertNotIn("--ngram", command)
+        self.assertEqual(self.explain(model, free=7 << 30)["Engine"].strip(), citron.NAME)
 
     def test_reasons_for_core(self):
         for change, reason in (({"free": 5 << 30}, "4 must stay free"), ({"LLAMA_ARG_N_GPU_LAYERS": "1"}, "LLAMA_ARG_N_GPU_LAYERS"),

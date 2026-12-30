@@ -8,12 +8,12 @@
 
 ## What it does
 
-Unsloth starts AIMD in place of its own `llama-server`. AIMD looks at the model, picks an engine and says which one and why.
+Unsloth starts AIMD in place of its own `llama-server`. AIMD looks at the model, picks an engine and says which one and why. It knows a model by its structure and never by its file name, so updates, fine-tunes and files of other uploaders work too, if the engine can read their compression.
 
 | Model | Engine |
 |---|---|
 | Qwen4-35B-A3B and its fine-tunes | A Radeon 880M version of [Citron](https://github.com/kazuho/citron) by Kazuho Oku |
-| NemoChonk Nano 95B, IQ2_XXS | An engine made for it, built on Kazuho Oku's [Citri](https://github.com/kazuho/citri) |
+| NemoChonk Nano 95B and its fine-tunes, if they fit in memory | An engine made for it, built on Kazuho Oku's [Citri](https://github.com/kazuho/citri) |
 | Models without experts, such as Muse Glimmer 30B | [llama.cpp](https://github.com/ggml-org/llama.cpp) with five patches |
 | Everything else, and whenever Citron or the patched llama.cpp cannot run | The llama.cpp that Unsloth installed |
 
@@ -128,7 +128,12 @@ It asks where to install, where your models are, and which engines to build. **P
 2. Restart Unsloth and load a model.
 3. If something is wrong, run `~/.local/share/aimd/bin/aimd doctor`. It says how to fix each problem.
 
-**Models it was tested with:** [Qwen4](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), [Muse](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) and [NemoChonk](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) in the GSQ-RCO versions by ISTA-DASLab. Qwen4 needs both of its files in one folder.
+**Models it was tested with:** [Qwen4](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), [Muse](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) and [NemoChonk](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) in the GSQ-RCO versions by ISTA-DASLab.
+
+**Qwen4's lookup table** is 11 to 41 GB and stays on disk. It can be inside the model's file, a second file (`-00002-of-00002`) or a file of its own. If Unsloth downloaded only ISTA-DASLab's first file (`-00001-of-00002`), Unsloth does not offer the model at all. Then:
+1. Download a table from the uploader's `ngram` folder into any of your model folders.
+2. Run `~/.local/share/aimd/bin/aimd link FILE` with the first file. It looks for a table that fits and links both files in AIMD's own folder. Nothing is copied or changed.
+3. Add the folder it names in Unsloth, once.
 
 **Faster code with Qwen4:** run `~/.local/share/aimd/bin/aimd drafter`. It downloads [DBlaze-FT](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B) by nxtlvltech (801 MB, Apache 2.0), converts it and keeps 551 MB. It shows this and asks first.
 
@@ -141,7 +146,8 @@ They are in `~/.local/share/aimd/bin`.
 | `aimd status` | the model that runs now, its engine, and the free memory |
 | `aimd doctor` | checks everything, shows the commands that fix a problem, and says which engine really runs each model |
 | `aimd models` | the models on this computer |
-| `aimd explain FILE` | which engine would run this model, and why |
+| `aimd explain FILE` | which engine would run this model right now, and why. It takes the same steps as a real launch |
+| `aimd link FILE` | puts a Qwen4 whose second file is missing together, so that Unsloth can load it |
 | `aimd build qwen4` | downloads and builds an engine. Also `nemochonk` and `muse`. Needed again after an update of Ruby |
 | `aimd drafter` | downloads and converts the drafter for Qwen4. Asks first |
 | `aimd rollback` | goes back to the llama.cpp used before |
@@ -164,8 +170,10 @@ To update, run `git pull` and `./install` again. To switch AIMD off for a while,
 
 - **One laptop, one tester.** On any other graphics chip, the engines for Qwen4 and NemoChonk are used only if you choose them, and may fail or write wrong text.
 - **One model at a time.** A second one waits up to 30 seconds for the first to unload.
-- **NemoChonk needs about 26.5 GiB of free memory,** so close your browser first. With less it does not load, and a message says how much is missing. Only the IQ2_XXS version works.
+- **NemoChonk needs about 26.5 GiB of free memory,** so close your browser first. With less it does not load, and a message says how much is missing. That is for the IQ2_XXS version. Larger ones do not fit in 32 GB, and its engine reads no K-quants (such as Q4_K_M) and no model split into several files.
 - **Qwen4 answers one request at a time** and does not support every option, such as `response_format`. It sees pictures only with the model's `mmproj` file in the same folder.
+- **Another chat template or tokenizer:** the engines for Qwen4 and NemoChonk write chats themselves. If a file's own template would write something else, AIMD uses llama.cpp instead, and a notification says so. Only the default for how much it thinks may differ.
+- **A lookup table found in another download** is checked for its shape and type. AIMD cannot see whether a fine-tune changed its contents.
 - **A drafter does not always help.** It is best for code.
 - **Patched llama.cpp:** [a bug on the similar Radeon 890M](https://github.com/ggml-org/llama.cpp/issues/27007) gave wrong text with Gemma 4. That model is untested here.
 - **An Unsloth update can break AIMD.** Then clear the custom llama.cpp folder, and Unsloth works as before.

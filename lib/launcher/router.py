@@ -3,8 +3,9 @@ import os
 import sys
 import threading
 import time
+import typing
 
-from . import child, citron, config, core, gguf, loading, needs, nemochonk, notify, reclaim, status, turn
+from . import child, citron, config, core, gguf, loading, needs, nemochonk, notify, reclaim, status, table, turn
 from .name import COMMAND, NAME
 
 PROBES = {"-h", "--help", "--usage", "--version", "--list-devices"}
@@ -17,6 +18,16 @@ SHARD_OPTIONS = {"--ple", "--shard"}
 NO_CHAT = turn.NO_CHAT
 CORE = f"{NAME} Core (llama.cpp)"
 PATCHED = f"{NAME} Core (patched llama.cpp)"
+
+
+class Plan(typing.NamedTuple):
+    """What a launch will do."""
+    engine: str | None  # None: the model does not start
+    why: str  # for the log
+    command: list = ()  # for a special engine: the whole command. For llama.cpp: the arguments
+    port: int = 0
+    instead: bool = False  # llama.cpp, because the engine made for this model cannot take it
+    layers: int = 0  # of NemoChonk's experts, on the CPU
 
 
 def values(args, options):
@@ -39,14 +50,70 @@ def model_files(args):
     return gguf.shards(models[-1]) + [f for value in values(args, SHARD_OPTIONS) for f in value.split(",")]
 
 
-def choose(path):
-    """(engine, reason) for a model file, before the options and the free memory are known."""
+def plan(args, files):
+    """What a launch with these arguments does. start() carries it out, and `explain` shows it."""
+    if nemochonk.is_it(files):
+        return plan_nemochonk(args, files)
+    qwen4 = citron.is_it(files)
+    if qwen4 and not citron.table_file(files[0], (values(args, SHARD_OPTIONS) or [None])[-1]):
+        return Plan(None, "its lookup table is missing, and no model folder has one that fits. Download the uploader's ngram file too")
+    made_for_it = False
     try:
-        citron.program()
-        citron.check_model(path)
+        made_for_it = qwen4 and bool(config.path("citron"))
+        command, where, note = citron.command(args, os.environ)
+        return Plan(citron.NAME, note, command, where)
     except (citron.No, OSError, ValueError) as error:
-        return CORE, f"not Citron: {error}"
-    return citron.NAME, "it is the fastest engine for this model, if the options and the free memory allow it"
+        why = f"not Citron: {error}"
+    missing = citron.too_large_for_core(there(files), nemochonk.LEAST) if made_for_it else None
+    if missing:
+        return Plan(None, f"{why.removeprefix('not ')}. {missing}")
+    return Plan(CORE, why, args, instead=made_for_it)
+
+
+def plan_nemochonk(args, files):
+    """NemoChonk has a rule of its own. Unsloth's options alone could take all the memory.
+
+    With too little memory for its engine it does not start: a start that turns out slow surprises more than a clear message.
+    llama.cpp runs it if the owner chose that, or if the engine cannot run the file and all of it fits in memory."""
+    try:
+        settings = config.read()
+        photos = values(args, nemochonk.PHOTOS)[-1:] if settings.get("nemochonk_photos") else []
+        drafter = nemochonk.drafter_beside(files) if settings.get("nemochonk_drafter") else None
+        context = nemochonk.context(int((values(args, {"-c", "--ctx-size"}) or [0])[-1]), bool(values(args, {"-fitc", "--fit-ctx"})))
+        ngram = settings.get("nemochonk_ngram", True)
+        why, unfit = "", False
+        try:
+            command, where, note = nemochonk.engine_command(args, files, context, photos, drafter, ngram)
+            return Plan(nemochonk.ENGINE, note, command, where)
+        except (nemochonk.No, OSError, ValueError) as error:
+            unfit = isinstance(error, nemochonk.Unfit)
+            if unfit:
+                missing = nemochonk.too_large_for_core(files, context)
+                if missing:
+                    raise nemochonk.No(f"{nemochonk.ENGINE}: {error}. {missing}") from None
+            elif config.path("nemochonk_engine") and settings.get("nemochonk_engine_on", True) and not photos and not drafter:
+                raise
+            if config.path("nemochonk_engine"):
+                why = f"not the {nemochonk.ENGINE}: {error}; "
+        args, count, note = nemochonk.arrange(args, files, context, photos, drafter, ngram)
+        return Plan(CORE, f"{why}{drafting(args)}, {note}", args, port(args) or 8080, unfit, count)
+    except (nemochonk.No, OSError, ValueError) as error:
+        return Plan(None, str(error))
+
+
+def there(files):
+    return [file for file in files if os.path.isfile(file)]
+
+
+def with_table(args, files, folder):
+    """(arguments, files, what to log). Finds the lookup table of a Qwen4 whose uploader keeps it somewhere else."""
+    if not citron.is_it(files) or values(args, SHARD_OPTIONS):
+        return args, files, ""
+    path, extra, note = table.complete(files[0], folder)
+    if not note:
+        return args, files, ""
+    args = [*nemochonk.without(args, MODEL_OPTIONS), "--model", path, *extra]
+    return args, model_files(args), note
 
 
 def say(args, files, engine, reason, context=None):
@@ -94,20 +161,6 @@ def drafting(args):
     return "no drafter" + (", only repeated text is drafted" if "ngram" in kind else "")
 
 
-def special(args, files):
-    """Run Citron if it can take this launch. Returns ("fallback", why not) or ("failed", why it was not ready)."""
-    try:
-        command, where, note = citron.command(args, os.environ)
-    except (citron.No, OSError, ValueError) as error:
-        return "fallback", f"not Citron: {error}"
-    say(args, files, citron.NAME, note, asked_context(command))
-    model = name(args, files)
-    failure = child.run(command, where, citron.environment(os.environ), on_its_engine(model, citron.NAME), model=model)
-    if needs.low(["qwen4"]):
-        failure += f", probably because of the low graphics memory limit, see {COMMAND} doctor"
-    return "failed", f"Citron failed before it was ready ({failure}) and its memory is free again"
-
-
 def port(args):
     """Where Unsloth will look for the server, or None if that is not a number."""
     try:
@@ -124,50 +177,47 @@ def without_mmap(args, files):
     return loading.check(files, others, drafts, context, 4 if "f32" in values(args, CACHE_TYPES) else 2)
 
 
-def made_for_it(args, files, context, photos, drafter, ngram):
-    """Run NemoChonk on its own engine if that can take this launch. Returns ("fallback" or "failed", why), or (None, "") if
-    the owner did not install it."""
-    try:
-        command, where, note = nemochonk.engine_command(args, context, photos, drafter, ngram)
-    except (nemochonk.No, OSError, ValueError) as error:
-        return ("fallback", f"not the {nemochonk.ENGINE}: {error}") if config.path("nemochonk_engine") else (None, "")
-    say(args, files, nemochonk.ENGINE, note, asked_context(command))
+def run_special(args, files, chosen):
+    """Run the model on the engine made for it, and end with it. Returns why it was not ready."""
+    say(args, files, chosen.engine, chosen.why, asked_context(chosen.command))
     model = name(args, files)
-    failure = child.run(command, where, citron.environment(os.environ, config.path("nemochonk_engine")), on_its_engine(model, f"the {nemochonk.ENGINE}"),
+    if chosen.engine == citron.NAME:
+        failure = child.run(chosen.command, chosen.port, citron.environment(os.environ), on_its_engine(model, citron.NAME), model=model)
+        if needs.low(["qwen4"]):
+            failure += f", probably because of the low graphics memory limit, see {COMMAND} doctor"
+        return f"Citron failed before it was ready ({failure}) and its memory is free again"
+    failure = child.run(chosen.command, chosen.port, citron.environment(os.environ, config.path("nemochonk_engine")), on_its_engine(model, f"the {nemochonk.ENGINE}"),
                         nemochonk.LEAST, warn=nemochonk.ENGINE_WARN, relieve=reclaim.idle_apps, model=model)
-    return "failed", f"the {nemochonk.ENGINE} failed before it was ready ({failure}) and its memory is free again"
+    return f"the {nemochonk.ENGINE} failed before it was ready ({failure}) and its memory is free again"
 
 
-def too_large(args, files):
-    """Run NemoChonk with its own rule, and end with it. Unsloth's options alone could take all the memory, so there is no fallback.
-    llama.cpp runs it only for an owner who chose that: a start that turns out slow surprises more than a clear message."""
-    model = name(args, files)
+def stop(model, why):
+    notify.problem("start", model, f"{model} did not start: {why.partition('. ')[0]}")
+    sys.exit(f"{COMMAND}: {model} did not start: {why}")
+
+
+def run_nemochonk_on_core(args, files, chosen):
+    """With its own rule and its own watch over the memory, and end with it."""
+    model, ready = name(args, files), threading.Event()
+    say(chosen.command, files, CORE, chosen.why)
+    if chosen.instead:
+        slower("fallback", model, chosen.why.partition("; ")[0].removeprefix(f"not the {nemochonk.ENGINE}: "))
+
+    def started():
+        ready.set()
+        notify.fixed(model, "start")
+        notify.news(f"{model} runs on llama.cpp")
+
+    def help_loading(pid):
+        if len(files) == 1:
+            nemochonk.help_loading(files[0], chosen.layers, pid, ready)
+
     try:
-        settings = config.read()
-        photos = values(args, nemochonk.PHOTOS)[-1:] if settings.get("nemochonk_photos") else []
-        drafter = nemochonk.drafter_beside(files) if settings.get("nemochonk_drafter") else None
-        context = nemochonk.context(int((values(args, {"-c", "--ctx-size"}) or [0])[-1]), bool(values(args, {"-fitc", "--fit-ctx"})))
-        moved = reclaim.idle_apps()
-        ngram = settings.get("nemochonk_ngram", True)
-        kind, why = made_for_it(args, files, context, photos, drafter, ngram)
-        if kind and not photos and not drafter and settings.get("nemochonk_engine_on", True):
-            raise nemochonk.No(why.removeprefix(f"not the {nemochonk.ENGINE}: "))
-        args, count, note = nemochonk.arrange(args, files, context, photos, drafter, ngram)
-        note = f"{why + '; ' if why else ''}{drafting(args)}, {note}, {moved / 2**20:.0f} MiB of open apps moved to swap"
-        say(args, files, CORE, note)
-        ready = threading.Event()
-
-        def started():
-            ready.set()
-            notify.fixed(model, "start")
-            notify.news(f"{model} runs on llama.cpp")
-
-        failure = child.run([core.server(), *args], int((values(args, {"--port"}) or [8080])[-1]), core.environment(os.environ),
-                            started, nemochonk.LEAST, lambda pid: nemochonk.help_loading(files[0], count, pid, ready), nemochonk.WARN, model=model)
-    except (nemochonk.No, OSError, ValueError) as error:
+        failure = child.run([core.server(), *chosen.command], chosen.port, core.environment(os.environ), started, nemochonk.LEAST,
+                            help_loading, nemochonk.WARN, model=model)
+    except OSError as error:
         failure = str(error)
-    notify.problem("start", model, f"{model} did not start: {failure.partition('. ')[0]}")
-    sys.exit(f"{COMMAND}: {model} did not start: {failure}")
+    stop(model, failure)
 
 
 def main(args, folder):
@@ -182,12 +232,12 @@ def main(args, folder):
         if patched and core.answered(patched, args):
             sys.exit(0)
     elif files:
-        args = start(args, files)
+        args = start(args, files, folder)
     server = core.server()
     os.execve(server, [server, *args], core.environment(os.environ))
 
 
-def start(args, files):
+def start(args, files, folder):
     """Run the model on the best engine that works. Returns the arguments for Unsloth's own build if it is that one's turn."""
     chat, model = not NO_CHAT.intersection(args), name(args, files)
     if chat:
@@ -197,9 +247,24 @@ def start(args, files):
             notify.problem("busy", model, f"{model} did not start: {str(busy).partition('. ')[0]}")
             sys.exit(f"{COMMAND}: {model} did not start: {busy}")
         notify.fixed(model, "busy")
-    if chat and nemochonk.is_it(files):
-        too_large(args, files)
-    kind, reason = special(args, files)
+    args, files, found = with_table(args, files, folder)
+    if found:
+        print(f"{COMMAND}: {found}", file=sys.stderr, flush=True)
+    nemo = chat and nemochonk.is_it(files)
+    if nemo:
+        reclaim.idle_apps()
+    kind, chosen = "fallback", plan(args, files) if chat else Plan(CORE, "a helper of Unsloth", args)
+    if chosen.engine is None:
+        stop(model, chosen.why)
+    if nemo and chosen.engine == CORE:
+        run_nemochonk_on_core(args, files, chosen)
+    reason = chosen.why
+    if chosen.engine != CORE:
+        reason = run_special(args, files, chosen)
+        missing = "" if nemo else citron.too_large_for_core(files, nemochonk.LEAST)
+        if nemo or missing:
+            stop(model, reason + (f". {missing}" if missing else ""))
+        kind, chosen = "failed", chosen._replace(instead=True)
     patched, why = core.build_for(files)
     if patched and not chat:
         patched, why = None, "helpers run on Unsloth's own build"
@@ -209,16 +274,16 @@ def start(args, files):
         reason += f"; {why}"
     if chat:
         # A model that Citron is made for should never end up here unnoticed.
-        if choose(files[0])[0] == citron.NAME:
+        if chosen.instead:
             slower(kind, model, reason.removeprefix("not Citron: "))
         else:
             notify.news(f"{model} runs on llama.cpp")
         reason = f"{drafting(args)}; {reason}"
-    table = loading.table_on_disk(files)
-    if table:
+    kept = loading.table_on_disk(files)
+    if kept:
         if values(args, {"--lazy-mode"})[-1:] != ["on"]:
             args = [*args, "--lazy-mode", "on"]  # works with every load mode, and the last one wins
-        reason += f"; its {table / 2**30:.1f} GiB lookup table stays on disk"
+        reason += f"; its {kept / 2**30:.1f} GiB lookup table stays on disk"
     if values(args, {"-lm", "--load-mode"})[-1:] == ["mmap"]:  # without this option llama.cpp already uses "none" here
         try:
             reason += f"; {without_mmap(args, files)}"

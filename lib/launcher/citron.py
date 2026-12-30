@@ -1,15 +1,17 @@
 """Citron, the special engine for Qwen4: whether it can take a launch, and the command that starts it."""
 import json
 import os
+import subprocess
 
-from . import config, gguf, gpu
+from . import config, gguf, gpu, structure, table, turn
+from .name import COMMAND
 from .name import NAME as PROJECT
 
 NAME = "Citron"
 ARCHITECTURE = "qwen4exp"
 # Qwen4-35B-A3B. Other models share the architecture name, so every number must match.
 DIMENSIONS = {
-    "block_count": 41, "nextn_predict_layers": 1, "embedding_length": 2048, "attention.head_count": 16,
+    "block_count": 40, "embedding_length": 2048, "attention.head_count": 16,
     "attention.head_count_kv": 2, "attention.key_length": 256, "attention.value_length": 256,
     "attention.layer_norm_rms_epsilon": 1e-6, "attention.indexer.head_count": 4, "attention.indexer.key_length": 128,
     "attention.indexer.top_k": 2048, "rope.freq_base": 1e7, "rope.dimension_count": 64, "expert_count": 256,
@@ -19,9 +21,11 @@ DIMENSIONS = {
     "ple.ngram_size": 3, "ple.heads_per_ngram": 8, "ple.conv_kernel": 4, "ple.eos_token_id": 248044,
     "ple.image_token_id": 248056, "embedding_length_per_layer_input": 128,
 }
-TABLE = "per_layer_token_embd.weight"  # the n-gram table. The engine reads single rows of it from the file, also if there is only one file
+LISTS = {"rope.dimension_sections": [11, 11, 10, 0], "ple.layers": [1], "attention.compress_ratios": [0, 0, 0, 4] * 10,
+         "attention.recurrent_layers": [True, True, True, False] * 10,
+         "ple.layer_multipliers": None, "ple.head_offsets": None, "ple.head_vocab_sizes": None}  # the engine reads these
 TYPES = set("F32 BF16 Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0 IQ1_S IQ1_M IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS".split())
-ONLY_THERE = {TABLE: "Q4_0", "blk.1.ple_conv1d.weight": "F16"}  # types that the engine reads in this tensor and in no other
+ONLY_THERE = {table.NAME: "Q4_0", "blk.1.ple_conv1d.weight": "F16"}  # types that the engine reads in this tensor and in no other
 DRAFTER_TYPES = {"F32", "BF16", "Q8_0"}
 GPUS = gpu.TESTED
 
@@ -31,10 +35,16 @@ CHAT_CACHE = 1024  # MiB of RAM for chats that are not the current one
 # Measured on the 880M with drafter, image part and a full chat cache, 32K to 142K tokens. The size of the files covers the
 # fixed part. The closest case is a full 142K chat: 18.8 GiB measured, 19.1 estimated.
 PER_TOKEN = 17 << 10
+CORE_WORKING = 5 << 28  # what llama.cpp needs besides the weights, with a short context
+CHECK = 60  # seconds, at most. It takes one to four
 
 
 class No(Exception):
     """Citron cannot take this launch. The text says why."""
+
+
+class Unfit(No):
+    """An engine cannot run this file at all, whatever the options and the free memory."""
 
 
 def anything(value):
@@ -89,12 +99,12 @@ DRAFTING = {
     "--spec-draft-n-max": anything, "--spec-draft-n-min": anything, "--spec-draft-n-ubatch": anything,
     "--spec-draft-sampling": anything,
 }
-USED = {"--model", "--port", "--host", "--ctx-size", "--alias", "--api-key-file", "--mmproj"}
+USED = {"--model", "--port", "--host", "--ctx-size", "--alias", "--api-key-file", "--mmproj", "--ple"}
 SHORT = {
     "-m": "--model", "-c": "--ctx-size", "-a": "--alias", "-mm": "--mmproj", "-np": "--parallel", "-kvu": "--kv-unified",
     "-fa": "--flash-attn", "-t": "--threads", "-tb": "--threads-batch", "-b": "--batch-size", "-ub": "--ubatch-size",
     "-lv": "--verbosity", "-lm": "--load-mode", "-dev": "--device", "-ngl": "--n-gpu-layers", "-md": "--model-draft",
-    "--spec-draft-model": "--model-draft",
+    "--spec-draft-model": "--model-draft", "--shard": "--ple",
 }
 
 
@@ -126,23 +136,62 @@ def options(args):
     return found
 
 
-def check_model(path):
+def other_model(path):
+    """Why this is not Qwen4-35B-A3B, or None."""
     header = gguf.Header(path)
     architecture = header.metadata.get("general.architecture")
     if architecture != ARCHITECTURE:
-        raise No(f"it is made for Qwen4, not {architecture}")
-    other = gguf.difference(header.metadata, ARCHITECTURE, DIMENSIONS)
+        return f"it is made for Qwen4, not {architecture}"
+    other = structure.other_size(header, ARCHITECTURE, DIMENSIONS, LISTS)
+    return other and f"this is another Qwen4 size: {other}"
+
+
+def is_it(files):
+    try:
+        return bool(files) and other_model(files[0]) is None
+    except (OSError, gguf.BadModel):
+        return False
+
+
+def table_file(path, given=None):
+    """The file with the lookup table: the one that is given, the model's own, or its second shard."""
+    if given:
+        return given
+    return next((file for file in gguf.shards(path) if os.path.isfile(file) and table.NAME in gguf.Header(file).kinds), None)
+
+
+def check_model(path, given=None):
+    """Raises for a file that the engine cannot run. given: a separate file with the lookup table"""
+    other = other_model(path)
     if other:
-        raise No(f"this is another Qwen4 size: {other}")
-    kinds = dict(header.kinds)
-    for shard in gguf.shards(path)[1:]:
-        kinds.update(gguf.Header(shard).kinds)
-    # The last layers only predict further tokens. The engine never loads them.
-    used = DIMENSIONS["block_count"] - DIMENSIONS["nextn_predict_layers"]
-    unused = tuple(f"blk.{layer}." for layer in range(used, DIMENSIONS["block_count"]))
-    wrong = {kind for name, kind in kinds.items() if kind not in TYPES and ONLY_THERE.get(name) != kind and not name.startswith(unused)}
-    if wrong:
-        raise No(f"it cannot read tensors of type {', '.join(sorted(wrong))}")
+        raise No(other)
+    header, at = gguf.Header(path), table_file(path, given)
+    if not at:
+        raise Unfit("its lookup table is missing, and no model folder has one that fits")
+    kinds, shapes = dict(header.kinds), dict(header.shapes)
+    if given and table.NAME in kinds:
+        raise Unfit("there are two lookup tables, one in the model and one besides")
+    if at != path:
+        one = gguf.Header(at)
+        kinds[table.NAME], shapes[table.NAME] = one.kinds.get(table.NAME, "nothing"), one.shapes.get(table.NAME, [])
+    problem = structure.problem(kinds, shapes, ARCHITECTURE, DIMENSIONS["block_count"], TYPES, ONLY_THERE)
+    if problem:
+        raise Unfit(problem + (f" (the model is split into {len(gguf.shards(path))} files)" if len(gguf.shards(path)) > 2 else ""))
+
+
+def ask(line, folder, engine):
+    """The engine's own answer to whether it can run these files: it reads the tokenizer, compares the chat format with the file's
+    template and lays out every tensor, without taking memory for the model. Raises Unfit, or returns what it says."""
+    try:
+        run = subprocess.run([*line, turn.CHECK], capture_output=True, text=True, errors="replace", timeout=CHECK, env=environment(os.environ, folder), check=False)
+    except subprocess.TimeoutExpired:
+        raise No(f"its check of the file took more than {CHECK} seconds") from None
+    if run.returncode == 0:
+        return run.stdout
+    why = (run.stderr.strip().splitlines() or ["no reason given"])[-1]
+    if "invalid option: --check" in run.stderr:
+        raise No(f"it is older than {PROJECT}. Build it again: {COMMAND} build {engine}")
+    raise Unfit(why.removeprefix(f"{os.path.basename(line[0])}: "))
 
 
 def check_gpu():
@@ -155,11 +204,26 @@ def available():
         return next(int(line.split()[1]) << 10 for line in file if line.startswith("MemAvailable:"))
 
 
+def weights(files):
+    """Bytes of these files without the lookup table, which stays on disk."""
+    return sum(os.path.getsize(f) - gguf.Header(f).tensor_size(table.NAME) for f in files)
+
+
+def largest_context(files):
+    """What fits in the free memory now. Below zero if not even the model does."""
+    return (available() - SPARE - weights(files) - CHAT_CACHE * MIB) // PER_TOKEN // 1024 * 1024
+
+
+def too_large_for_core(files, least):
+    """Why llama.cpp could not hold this model in memory either, or None. least: bytes that must stay available"""
+    missing = weights(files) + CORE_WORKING + least - available()
+    return f"{missing / 2**30:.1f} GiB of memory is missing for slower llama.cpp too" if missing > 0 else None
+
+
 def check_memory(files, context, chosen):
-    fixed = sum(os.path.getsize(f) - gguf.Header(f).tensor_size(TABLE) for f in files) + CHAT_CACHE * MIB
-    room = available() - SPARE - fixed
+    room = available() - SPARE - weights(files) - CHAT_CACHE * MIB
     if room < PER_TOKEN * context:
-        largest = room // PER_TOKEN // 1024 * 1024
+        largest = largest_context(files)
         advice = f"The largest context that fits now is {largest}" if largest >= 4096 else "No context fits now"
         raise No(f"a context of {context} tokens ({chosen}) would leave {(SPARE + room - PER_TOKEN * context) / 2**30:.2f} GiB of "
                  f"memory free, and {SPARE / 2**30:.0f} must stay free. {advice}")
@@ -193,12 +257,12 @@ def program():
 
 def command(args, env):
     """(command, port, what to log) for this launch, or No."""
-    line = [program()]
     given = options(args)
+    folder, line = config.path("citron"), [program()]
     model = given.get("--model")
     if not model:
         raise No("no model file is named")
-    check_model(model)
+    check_model(model, given.get("--ple"))
     # A leaked variable changes llama.cpp's behaviour just like an option.
     leaked = sorted(name for name in env if name.startswith("LLAMA_ARG_"))
     if leaked:
@@ -213,10 +277,19 @@ def command(args, env):
     draft, note = drafter(given)
     image = given.get("--mmproj")
     chosen = "set in Unsloth" if "--fit-ctx" in given else "Unsloth's Auto"  # Unsloth sends --fit-ctx only with a size you set
+    files = ["--model", model, "--context-size", str(context)]
+    if given.get("--ple"):
+        files += ["--ngram", given["--ple"]]
+    try:
+        ask([*line, *files, *(["--draft", draft] if draft else [])], folder, "qwen4")
+    except Unfit as error:
+        if not draft:
+            raise
+        ask([*line, *files], folder, "qwen4")  # only the drafter does not go with this file
+        draft, note = None, f"no drafter: {os.path.basename(draft)} does not go with this model ({error})"
     check_memory([f for f in (model, draft, image) if f], context, chosen)
     note = f"{note}, context {context} ({chosen}), {'pictures work' if image else 'no pictures: no image file next to the model'}"
-    line += ["--listen", f"{given.get('--host', '127.0.0.1')}:{port}", "--model", model, "--context-size", str(context),
-             "--cache-ram", str(CHAT_CACHE)]
+    line += ["--listen", f"{given.get('--host', '127.0.0.1')}:{port}", *files, "--cache-ram", str(CHAT_CACHE)]
     for option, value in (("--model-id", given.get("--alias")), ("--api-key-file", given.get("--api-key-file")),
                           ("--mmproj", image), ("--draft", draft)):
         if value:

@@ -90,26 +90,29 @@ class Notify(unittest.TestCase):
         self.assertEqual(len(self.lines()), 1)
 
     def nemochonk(self, engine, more=(), **settings):
-        """What NemoChonk runs on, up to the notification: the commands that were started."""
+        """What NemoChonk runs on, up to the notification: the commands that were started. engine: why it does not run on its own"""
         started = []
         config.write(**settings)
-        with (mock.patch.object(router, "made_for_it", lambda *_: engine), mock.patch.object(router.reclaim, "idle_apps", lambda: 0),
+        with (mock.patch.object(nemochonk, "engine_command", side_effect=engine), mock.patch.object(router.reclaim, "idle_apps", lambda: 0),
+              mock.patch.object(nemochonk, "is_it", lambda _: True), mock.patch.object(nemochonk, "too_large_for_core", lambda *_: None),
+              mock.patch.object(router.citron, "is_it", lambda _: False), mock.patch.object(router.turn, "take", lambda: None),
               mock.patch.object(nemochonk, "arrange", lambda args, *_: (args, 2, "2 layers on the CPU")), mock.patch.object(router.core, "server", lambda: "x"),
               mock.patch.object(router.core, "environment", dict),
               mock.patch.object(child, "run", lambda command, port, env, ready, *_, **__: (started.append(command), ready(), sys.exit(0))), self.assertRaises(SystemExit) as end):
-            router.too_large([*MODEL, *more], ["/x/y.gguf"])
+            router.start([*MODEL, *more], ["/x/y.gguf"], "/x")
         self.message = str(end.exception.code)
         return len(started), self.lines()
 
-    def test_nemochonk_runs_on_llama_cpp_only_if_the_owner_chose_it(self):
+    def test_nemochonk_runs_on_llama_cpp_only_if_the_owner_chose_it_or_its_engine_cannot(self):
         no = "0.9 GiB of memory is missing. Close some apps, then load the model again"
-        self.assertEqual(self.nemochonk((None, "")), (1, []))
-        self.assertEqual(self.nemochonk(("fallback", "it is switched off"), nemochonk_engine_on=False), (1, []))
-        self.assertEqual(self.nemochonk(("fallback", "it cannot see photos"), ["--mmproj", "/x/photos.gguf"], nemochonk_engine_on=True, nemochonk_photos=True), (1, []))
+        self.assertEqual(self.nemochonk(nemochonk.No("it is not installed")), (1, []))
+        config.write(nemochonk_engine="/engine")
+        self.assertEqual(self.nemochonk(nemochonk.No("it is switched off"), nemochonk_engine_on=False), (1, []))
+        self.assertEqual(self.nemochonk(nemochonk.No("it cannot see photos"), ["--mmproj", "/x/photos.gguf"], nemochonk_engine_on=True, nemochonk_photos=True), (1, []))
         config.write(nemochonk_photos=False)
-        self.assertEqual(self.nemochonk(("fallback", f"not the NemoChonk engine: {no}")), (0, ["Nemo did not start: 0.9 GiB of memory is missing"]))
+        self.assertEqual(self.nemochonk(nemochonk.No(no)), (0, ["Nemo did not start: 0.9 GiB of memory is missing"]))
         self.assertIn(f"Nemo did not start: {no}", self.message)  # Unsloth shows this line
-        self.assertEqual(self.nemochonk(("failed", "the NemoChonk engine failed before it was ready"))[0], 0)
+        self.assertEqual(self.nemochonk(nemochonk.Unfit("its template differs")), (1, ["Nemo runs on slower llama.cpp: its template differs"]))
 
     def test_one_silent_line_that_replaces_the_last_and_is_not_kept(self):
         notify.problem("start", "Nemo", "Nemo did not start: " + "word " * 60)

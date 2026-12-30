@@ -13,7 +13,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(HERE, "lib"))
 
-from launcher import config, core, engines, needs, unsloth  # noqa: E402
+from launcher import config, core, engines, needs, table, unsloth  # noqa: E402
 from launcher.name import COMMAND, NAME  # noqa: E402
 
 PARTS = ("bin/cli", "bin/llama-server", "lib/launcher", "patches", "build-llama",
@@ -157,6 +157,7 @@ def uninstall(folder, yes):
     for name in folders:
         shutil.rmtree(os.path.join(folder, name, "__pycache__"), ignore_errors=True)
     engines.remove(folder)
+    table.remove(folder)
     settings = full(config.PATH)
     if found["made_settings"]:
         remove(settings)  # it did not exist before

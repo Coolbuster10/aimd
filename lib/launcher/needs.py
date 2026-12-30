@@ -16,6 +16,7 @@ GIB = 1 << 30
 LIMIT = {"qwen4": 20, "muse": 20, "nemochonk": 26}
 # GiB that stay for everything else. NemoChonk was tested with 4.5, and needs the other apps closed.
 LEAVE = {"qwen4": 8, "muse": 8, "nemochonk": 4}
+NEMOCHONK = 26.4  # GiB of free memory for its smallest version, IQ2_XXS, with the shortest context. A launch calculates it exactly
 
 MODPROBE = "/etc/modprobe.d"
 OUR_FILE = f"{MODPROBE}/{COMMAND}-gpu-memory.conf"

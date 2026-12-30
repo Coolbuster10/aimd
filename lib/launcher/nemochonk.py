@@ -1,4 +1,4 @@
-"""NemoChonk Nano 95B in IQ2_XXS, the one model that runs although it does not fit on the GPU.
+"""NemoChonk Nano 95B, the one model that runs although it does not fit on the GPU.
 
 Some of its expert layers stay on the CPU's side, mapped from the file, so Linux can drop them and read them again when memory
 gets short. The router watches the memory and stops the model before the laptop runs out. Measured in bench/nemochonk-2026-12-25.md.
@@ -10,7 +10,7 @@ import os
 import re
 import time
 
-from . import citron, config, gguf, gpu, needs
+from . import citron, config, gguf, gpu, needs, structure
 from .name import COMMAND
 
 ARCHITECTURE = "nemochonk"
@@ -22,8 +22,6 @@ PART = 256 << 20
 AHEAD = 1 << 30
 SLOW = 5000  # pages a second, one at a time. A good start has under 500.
 NOT_THERE = bytes(range(128))  # the highest bit of a page's entry says whether it is in memory
-SIZE = 28141301344  # of the file that everything was measured with
-LARGEST = SIZE + (1 << 30)  # The larger versions of this model need other settings.
 # What the engine is made for. Every number must match.
 DIMENSIONS = {
     "block_count": 40, "embedding_length": 3072, "attention.head_count": 16, "rope.freq_base": 10000.0,
@@ -34,7 +32,7 @@ DIMENSIONS = {
     "ssm.conv_kernel": 4, "ssm.group_count": 24, "ssm.state_size": 128, "ssm.time_step_rank": 24, "ssm.inner_size": 1536,
     "router_bias_space": "score", "hyper_connection.count": 3, "vocab_size": 262144,
 }
-TENSORS = 1048
+LISTS = {"feed_forward_length": None, "attention.head_count_kv": None, "expert_feed_forward_length": None}  # the shapes say the same
 TYPES = set("F32 BF16 Q8_0 IQ1_S IQ1_M IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS".split())
 SPARE = 2 << 30  # should stay available. With less, more layers go to the CPU's side, which Linux can drop.
 DRAFTED = 1  # tokens at a time
@@ -54,8 +52,6 @@ PHOTOS = {"-mm", "--mmproj"}
 # An engine made for this model, which keeps all of it on the GPU. It is a third faster, but Linux cannot drop any of its memory,
 # so it only starts when there is enough. Otherwise the owner is told why. llama.cpp runs the model if the owner chose that.
 ENGINE = "NemoChonk engine"
-ENGINE_SIZE = 25354 << 20  # on the GPU, without the context, with drafting. Exact
-ENGINE_PER_TOKEN = 5280  # of context, exact
 ENGINE_ITSELF = 300 << 20  # the program, and what the kernel needs to manage so much GPU memory: 181 MiB while loading, then 100 more
 ENGINE_CONTEXTS = (65536, 49152, 32768)  # the largest that fits, unless the owner chose a smaller one
 EFFORTS = ("low", "high", "max")
@@ -69,6 +65,10 @@ class No(Exception):
     """Why the model cannot be started."""
 
 
+class Unfit(No):
+    """The engine cannot run this file at all, whatever the free memory."""
+
+
 def drafter_beside(files):
     """The drafter in the model's folder, or None. Unsloth does not pass it on by itself."""
     found = sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(files[0])), "mtp-*.gguf")))
@@ -76,14 +76,24 @@ def drafter_beside(files):
 
 
 def is_it(files):
+    """Whether this is NemoChonk Nano 95B, in any compression."""
     try:
-        if len(files) != 1 or os.path.getsize(files[0]) > LARGEST:
-            return False
-        header = gguf.Header(files[0])
-        return (header.metadata.get("general.architecture") == ARCHITECTURE and not gguf.difference(header.metadata, ARCHITECTURE, DIMENSIONS)
-                and header.tensor_count == TENSORS and header.kinds.get(EMBEDDING) == "BF16" and header.types.keys() <= TYPES)
+        header = gguf.Header(files[0]) if files else None
+        return bool(header) and header.metadata.get("general.architecture") == ARCHITECTURE and not structure.other_size(header, ARCHITECTURE, DIMENSIONS, LISTS)
     except (OSError, gguf.BadModel):
         return False
+
+
+def check_model(files):
+    """Raises for a file that the engine cannot run."""
+    if len(files) > 1:
+        raise Unfit("it cannot read a model that is split into several files")
+    header = gguf.Header(files[0])
+    if header.kinds.get(EMBEDDING, "BF16") != "BF16":
+        raise Unfit(f"it reads {EMBEDDING} only as BF16, not {header.kinds[EMBEDDING]}")
+    problem = structure.problem(header.kinds, header.shapes, ARCHITECTURE, DIMENSIONS["block_count"], TYPES, {})
+    if problem:
+        raise Unfit(problem)
 
 
 def without(args, options, flags=()):
@@ -99,29 +109,38 @@ def without(args, options, flags=()):
     return kept
 
 
-def expert_layers(header):
+def expert_layers(headers):
     """[(layer, bytes of its experts)] in order."""
     sizes = {}
-    for name in header.names():
-        match = EXPERTS.fullmatch(name)
-        if match:
-            sizes[int(match[1])] = sizes.get(int(match[1]), 0) + header.tensor_size(name)
+    for header in headers:
+        for name in header.names():
+            match = EXPERTS.fullmatch(name)
+            if match:
+                sizes[int(match[1])] = sizes.get(int(match[1]), 0) + header.tensor_size(name)
     return sorted(sizes.items())
 
 
-def layers_on_cpu(path, context, extra, room):
+def layers_on_cpu(files, context, extra, room):
     """(expert layers on the CPU, value for --n-cpu-moe): the fewest that fit in this much GPU memory."""
-    header = gguf.Header(path)
-    experts = expert_layers(header)
-    need = os.path.getsize(path) - header.tensor_size(EMBEDDING) + WORKING + PER_TOKEN * context + extra
+    headers = [gguf.Header(path) for path in files]
+    need = sum(map(os.path.getsize, files)) - sum(header.tensor_size(EMBEDDING) for header in headers) + WORKING + PER_TOKEN * context + extra
     if need <= room:
         return 0, 0
-    for count, (layer, size) in enumerate(experts, 1):
+    for count, (layer, size) in enumerate(expert_layers(headers), 1):
         need -= size
         if need <= room:
             return count, layer + 1
     raise No(f"it needs at least {need / 2**30:.1f} GiB of memory for the GPU, and {max(room, 0) / 2**30:.1f} GiB can be used. "
              "Close other apps and models, or choose a smaller context")
+
+
+def too_large_for_core(files, context):
+    """Why llama.cpp could not hold all of this model in memory, or None."""
+    need = sum(map(os.path.getsize, files)) + WORKING + PER_TOKEN * context + LEAST
+    missing = need - citron.available()
+    if missing <= 0:
+        return None
+    return "it is too large for this computer" if need > needs.ram() else f"{missing / 2**30:.1f} GiB of memory is missing for slower llama.cpp too"
 
 
 def major_faults(pid):
@@ -175,7 +194,7 @@ def help_loading(path, count, pid, ready):
             here = max(grown, key=grown.get, default=0) * PART
             read(file, here, here + AHEAD)
         header = gguf.Header(path)
-        on_cpu = {layer for layer, _ in expert_layers(header)[:count]}
+        on_cpu = {layer for layer, _ in expert_layers([header])[:count]}
         for name in sorted(header.names(), key=header.start):
             expert = EXPERTS.fullmatch(name)
             if name == EMBEDDING or expert and int(expert[1]) in on_cpu:
@@ -222,7 +241,7 @@ def effort(args):
     return level
 
 
-def engine_command(args, size, photos, drafter, ngram=True):
+def engine_command(args, files, size, photos, drafter, ngram=True):
     """(command, port, what to log) if the special engine can take this launch, else No."""
     line = [engine()]
     if photos:
@@ -236,15 +255,27 @@ def engine_command(args, size, photos, drafter, ngram=True):
         citron.check_gpu()
     except (citron.No, ValueError) as error:
         raise No(str(error)) from None
+    try:
+        check_model(files)
+        said = json.loads(citron.ask([*line, "--model", files[0], "--context-size", str(ENGINE_CONTEXTS[-1]), *(["--draft"] if ngram else [])],
+                                     config.path("nemochonk_engine"), "nemochonk"))
+    except citron.Unfit as error:
+        raise Unfit(str(error)) from None
+    except citron.No as error:
+        raise No(str(error)) from None
+    per_token = said["bytes_per_token"]
+    itself = said["gpu_bytes"] - per_token * ENGINE_CONTEXTS[-1]  # exact, calculated from the header
     asked = size
     memory, room = citron.available() - ENGINE_ITSELF - ENGINE_SPARE, gpu_limit() - gpu.used() - MARGIN
-    itself = ENGINE_SIZE + os.path.getsize(given["--model"]) - SIZE  # another version of the file can be a little larger or smaller
-    most = (min(memory, room) - itself) // ENGINE_PER_TOKEN
+    most = (min(memory, room) - itself) // per_token
     size = next((n for n in (asked, *ENGINE_CONTEXTS) if n <= min(asked, most)), None)
     if size is None:
-        missing = itself + ENGINE_PER_TOKEN * min(asked, ENGINE_CONTEXTS[-1]) - min(memory, room)
+        least = itself + per_token * min(asked, ENGINE_CONTEXTS[-1])
+        if least + ENGINE_ITSELF + ENGINE_SPARE > needs.ram():
+            raise No(f"it is too large for this computer: it takes {least / 2**30:.1f} GiB of graphics memory")
+        missing = least - min(memory, room)
         advice = "Close some apps, then load the model again"
-        if gpu_limit() < needs.LIMIT["nemochonk"] * needs.GIB:
+        if gpu_limit() - MARGIN < least:
             advice = f"Linux lets the graphics chip use only {gpu_limit() / 2**30:.1f} GiB. This shows how to change that: {COMMAND} doctor"
         raise No(f"{missing / 2**30:.2f} GiB of {'memory' if memory < room else 'graphics memory'} is missing. {advice}")
     line += ["--listen", f"{given.get('--host', '127.0.0.1')}:{port}", "--model", given["--model"], "--context-size", str(size)]
@@ -264,7 +295,7 @@ def arrange(args, files, size, photos, drafter, ngram=True):
     args = without(args, PHOTOS) if not photos else args
     extra = os.path.getsize(drafter) if drafter else 0
     memory = citron.available() - SPARE - sum(os.path.getsize(path) for path in photos)
-    count, blocks = layers_on_cpu(files[0], size, extra, min(gpu_limit() - gpu.used() - MARGIN, memory))
+    count, blocks = layers_on_cpu(files, size, extra, min(gpu_limit() - gpu.used() - MARGIN, memory))
     args = [*args, "--ctx-size", str(size), "--load-mode", "mmap", "--fit", "off", "--n-gpu-layers", "99", "--n-cpu-moe", str(blocks), "--parallel", "1",
             "--cache-ram", str(OLD_PROMPTS)]
     if photos:

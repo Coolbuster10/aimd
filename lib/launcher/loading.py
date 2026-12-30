@@ -6,12 +6,12 @@ what stays on the CPU's side is then a real copy, which Linux cannot drop. So "n
 """
 import os
 
-from . import citron, config, gguf
+from . import citron, config, gguf, table as lookup
 
 SPARE = 3 << 30  # must stay free besides everything the model needs
 # Compute buffers, picture part, drafter and the rest. Measured with both drafter and picture part: 1.7 GiB.
 WORKING = 2 << 30
-LOOKUP_TABLE = "per_layer_token_embd.weight"  # the only tensor llama.cpp can read row by row from disk
+LOOKUP_TABLE = lookup.NAME  # the only tensor llama.cpp can read row by row from disk
 KEPT_ON_DISK = 4 << 30  # llama.cpp's own limit for doing so by itself
 
 

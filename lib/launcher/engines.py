@@ -16,9 +16,9 @@ GITHUB = "https://github.com/Coolbuster10/"
 SETTINGS = {"qwen4": "citron", "nemochonk": "nemochonk_engine", "muse": "core"}
 
 # (folder, repository, commit), then the Ruby gems. Change a commit only together with a test of that engine.
-CITRON = [("", GITHUB + "citron", "b538772919cdb63357871397a3121dd95645ad36")]
+CITRON = [("", GITHUB + "citron", "e96d9667d39be1b43f03a3fcc80cd666586a004f")]
 CITRON_GEMS = ["rake:13.4.2", "webrick:1.9.2"]
-NEMOCHONK = [("engine", GITHUB + "citri-museglimmer15-rx7900xtx", "25655700ae0201dacc6b9a20b2b0ba3e9bb1554b"),
+NEMOCHONK = [("engine", GITHUB + "citri-museglimmer15-rx7900xtx", "bba4a3e1ffd618cae6b6b43b2f72b39cb929101b"),
              ("core", GITHUB + "citri", "bb90285a8510e63be6792b101642b0b815fe0080")]
 NEMOCHONK_GEMS = ["rake:13.4.2", "base64:0.3.0", "nio4r:2.8.1", "puma:8.2.1", "rack:3.2.9"]
 LLAMA = "deps/llama.cpp"  # the submodule that both need. The other one is for an option that is not used here.

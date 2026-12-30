@@ -86,7 +86,20 @@ again.
 2. Read the first header field, `general.architecture`. If no special engine lists it, use Core. Most models stop here.
 3. Otherwise read the whole header (about 0.35 s) and apply the routing rules. Any "no" means Core.
 
-`lib/launcher/citron.py` holds the rules, the option lists and the reason for each ignored option.
+`lib/launcher/citron.py` holds the rules, the option lists and the reason for each ignored option. `router.plan` decides, and both a launch
+and `aimd explain` call it, so they cannot disagree.
+
+**How a model is known.** By `general.architecture`, every number and short list in the header, and the name and shape of every tensor
+(`structure.py`, `structures.json`). Never by its name, size or hash. Layers that only predict further tokens are ignored, and may be missing.
+
+**The engine has the last word.** Before every launch it is asked with `--check` (1 to 4 seconds): it lays out all tensors, tests the special tokens, and
+renders the file's own chat template for conversations of every kind, to compare that with what it writes itself. If it says no, llama.cpp runs
+the model if the weights fit in memory, with one notification. Otherwise nothing starts.
+
+**The lookup table** (`table.py`) may be in the model's file, in its second shard, or in a file that Unsloth names with `--ple`. If it is missing, the router looks
+for a file with exactly this one tensor in the right shape, in the same download first and then in all model folders, and links it next to the
+model in `linked/` in the AIMD folder. It never counts as memory. Unsloth 2026.12.15 does not offer a lone first shard (**checked** with its own functions), so `aimd link`
+makes the same links before a launch, for a folder that the owner adds to Unsloth.
 
 **Routing rules for Citron**
 1. `general.architecture` is `qwen4exp` **and** the model's dimensions are the ones Citron is written for. The
@@ -117,7 +130,7 @@ client has gone is dropped without running. A chat title waits for the reply in 
 ## The model that is larger than the memory
 
 NemoChonk Nano 95B in IQ2_XXS takes 26 GiB on the GPU's side and 1.5 GiB for its embedding table, on a laptop with 30.5 GiB for everything.
-`lib/launcher/nemochonk.py` applies to that model in that size: every number in the header, the number of tensors and their types must match. Measured in `bench/nemochonk-2026-12-25.md`.
+`lib/launcher/nemochonk.py` applies to that model in every compression. Measured in `bench/nemochonk-2026-12-25.md`.
 
 1. **Expert layers on the CPU.** `--n-cpu-moe` with `mmap`: as few layers as leave 2 GiB available, usually 1 to 3. That option
    counts blocks, and not every block has experts, so the rule reads the header to translate one into the other.
@@ -130,10 +143,10 @@ NemoChonk Nano 95B in IQ2_XXS takes 26 GiB on the GPU's side and 1.5 GiB for its
    which Unsloth sends by itself, does not need a second model and is on, with its own switch (`aimd ngram on|off`).
 5. **Old prompts** may take 1 GiB instead of 8.
 6. **Context:** 64K unless the owner chose a size. Unsloth's Auto asks for 443,648 tokens. Unsloth reads the real size from the server.
-7. **The engine made for it** goes first (`engine_command`). It is a Ruby and Vulkan program from the same family as Citron, in a clone of its own, and
+7. **The engine made for it** goes first (`engine_command`). Its size on the GPU is calculated from the header by the engine itself, which gives exactly what was measured: 25,354 MiB and 5,280 bytes for each token. It is a Ruby and Vulkan program from the same family as Citron, in a clone of its own, and
    takes 26 GiB that cannot be dropped. It starts only if at least 1.1 GiB stays available at the lowest point, photos and drafter are off, and it knows every option
    (the list for Citron). The context is 64K, 48K or 32K, the largest that fits both the available memory and the GPU's limit. `--draft` follows `aimd ngram`. Its memory grows by about 100 MiB in use, so the
-   owner is told to close apps only close to 1 GiB, and idle apps are moved to swap every 15 seconds while memory is that low. The engine gives kept chats back, and tells the open chat why if it is stopped. Unsloth shows an engine that just ends as a normal end of the answer. If it cannot start, nothing else does: the router ends with the reason, which Unsloth shows after a failed load (**checked**). llama.cpp runs the model as described here only with `aimd engine off`, photos or the drafter on, or without the engine. Measured in `bench/nemochonk-engine-2026-12-28.md`.
+   owner is told to close apps only close to 1 GiB, and idle apps are moved to swap every 15 seconds while memory is that low. The engine gives kept chats back, and tells the open chat why if it is stopped. Unsloth shows an engine that just ends as a normal end of the answer. If there is too little memory for it, nothing else starts: the router ends with the reason, which Unsloth shows after a failed load (**checked**). llama.cpp runs the model as described here if the engine cannot read the file and all of it fits in memory, or with `aimd engine off`, photos or the drafter on, or without the engine. Measured in `bench/nemochonk-engine-2026-12-28.md`.
 8. **Idle apps go to swap first,** through `memory.reclaim` of the owner's own control groups (`reclaim.py`). Terminals, the desktop and anything that
    runs a model are left alone.
 

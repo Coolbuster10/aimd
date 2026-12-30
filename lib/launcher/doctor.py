@@ -200,8 +200,7 @@ def engines_used():
         other_ruby(config.path("nemochonk_engine"), "nemochonk")
         if gpu.limit() < needs.LIMIT["nemochonk"] * needs.GIB:
             return f"it does NOT START: {limit}, and it needs {needs.LIMIT['nemochonk']}"
-        least = nemochonk.ENGINE_SIZE + nemochonk.ENGINE_ITSELF + nemochonk.ENGINE_SPARE + nemochonk.ENGINE_PER_TOKEN * nemochonk.ENGINE_CONTEXTS[-1]
-        return f"the {nemochonk.ENGINE}" if free >= least else f"it does NOT START now: it needs {least / needs.GIB:.1f} GiB of free memory"
+        return f"the {nemochonk.ENGINE}" if free >= needs.NEMOCHONK * needs.GIB else f"it does NOT START now: it needs {needs.NEMOCHONK} GiB of free memory"
 
     def answer(ask, otherwise):
         try:

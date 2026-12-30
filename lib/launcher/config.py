@@ -5,6 +5,7 @@ import os
 from .name import COMMAND
 
 PATH = f"~/.config/{COMMAND}/config.json"
+HUB = "~/.cache/huggingface/hub"
 SETTINGS = {"model_folders": list, "citron": str, "drafter": str, "core": str, "core_before": str, "load_without_mmap": bool,
             "nemochonk_photos": bool, "nemochonk_drafter": bool, "nemochonk_ngram": bool,
             "nemochonk_engine": str, "nemochonk_engine_on": bool, "notify": str, "untested_gpu": bool}
@@ -29,6 +30,10 @@ def read():
         if not isinstance(value, SETTINGS[name]) or (name == "model_folders" and not all(isinstance(f, str) for f in value)):
             raise ValueError(f"{path}: {name!r} must be {WANTED[SETTINGS[name]]}")
     return config
+
+
+def model_folders():
+    return [os.path.expanduser(folder) for folder in [HUB, *read().get("model_folders", [])]]
 
 
 def path(name):

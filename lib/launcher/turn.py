@@ -15,6 +15,7 @@ PROC = "/proc"
 SERVERS = {"llama-server", "citron", "nemochonk"}
 MODEL_OPTIONS = {"-m", "--model"}
 NO_CHAT = {"--embedding", "--embeddings", "--reranking", "--rerank"}  # Unsloth's own helpers. They are small and run beside a model
+CHECK = "--check"  # an engine that only looks at a file
 PATIENCE = 30  # seconds. A model is gone within 10, so one that is still there is in use
 SETTLED = 0.2  # seconds without a change
 CHANGE = 16 << 20
@@ -35,7 +36,7 @@ def served(pid):
     except OSError:
         return None
     program = [os.path.basename(arg) for arg in args[:2]]
-    if program[0].startswith("python") or not SERVERS.intersection(program) or NO_CHAT.intersection(args):
+    if program[0].startswith("python") or not SERVERS.intersection(program) or NO_CHAT.intersection(args) or CHECK in args:
         return None
     for number, arg in enumerate(args[:-1]):
         option, equals, value = arg.partition("=")

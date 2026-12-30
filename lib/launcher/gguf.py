@@ -8,6 +8,7 @@ MAX_KEYS = 1 << 16
 MAX_TENSORS = 1 << 20
 MAX_STRING = 1 << 26  # chat templates are long; nothing real comes near 64 MiB
 MAX_DIMENSIONS = 4
+MAX_LIST = 256  # longer lists of numbers are skipped, as all lists of texts
 
 SHARD = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
@@ -35,25 +36,16 @@ def shards(path):
     return [f"{path[:match.start()]}-{n:05}-of-{total:05}.gguf" for n in range(1, total + 1)]
 
 
-def difference(metadata, architecture, wanted):
-    """The first setting that is not as wanted, as text, or None. Every number must be there, and no other."""
-    prefix = architecture + "."
-    found = {k[len(prefix):]: v for k, v in metadata.items() if k.startswith(prefix) and k != prefix + "context_length"}
-    for name in sorted(wanted.keys() | found.keys()):
-        want, have = wanted.get(name), found.get(name)
-        same = have == want if isinstance(want, str) else isinstance(have, (int, float)) and want is not None and abs(have - want) <= abs(want) * 1e-6
-        if not same:
-            return f"{name} is {have}, not {want}"
-    return None
-
-
 class Header:
-    """metadata: every value except arrays, which are skipped. types: {tensor type name: count}. kinds: {tensor: its type}."""
+    """metadata: every value except lists. lists: the short ones of numbers. types: {tensor type name: count}.
+    kinds: {tensor: its type}. shapes: {tensor: its dimensions, without ones at the end}."""
 
     def __init__(self, path, tensors=True):
         self.metadata = {}
+        self.lists = {}
         self.types = {}
         self.kinds = {}
+        self.shapes = {}
         self._offsets = {}
         try:
             with open(path, "rb") as file:
@@ -76,7 +68,9 @@ class Header:
         for _ in range(self._count(MAX_KEYS, "metadata keys")):
             key = self._string()
             value = self._value(self._number("<I"))
-            if value is not None:
+            if isinstance(value, list):
+                self.lists[key] = value
+            elif value is not None:
                 self.metadata[key] = value
         if tensors:
             for _ in range(self.tensor_count):
@@ -103,7 +97,10 @@ class Header:
         dimensions = self._number("<I")
         if dimensions > MAX_DIMENSIONS:
             raise BadModel(f"a tensor has {dimensions} dimensions")
-        self._skip(8 * dimensions)
+        shape = [self._number("<Q") for _ in range(dimensions)]
+        while len(shape) > 1 and shape[-1] == 1:
+            shape.pop()
+        self.shapes[tensor] = shape
         kind = self._number("<I")
         name = TENSOR_TYPES.get(kind, "?")
         name = f"type {kind}" if name == "?" else name
@@ -123,8 +120,11 @@ class Header:
                 raise BadModel("an array is longer than the file")
             for _ in range(count):
                 self._skip_string()
-        else:
+        elif count > MAX_LIST:
             self._skip(struct.calcsize(self._scalar(item)) * count)
+        else:
+            form = self._scalar(item)
+            return [self._number(form) for _ in range(count)]
         return None
 
     @staticmethod
