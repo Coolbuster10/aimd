@@ -22,7 +22,7 @@ def patched():
     """(folder of the patched build, None), or (None, why it is not used)."""
     try:
         where = config.path("core")
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         return None, str(error)
     if not where or where == OFF:
         return None, "the patched build is switched off"

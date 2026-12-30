@@ -245,7 +245,7 @@ def updated(args, files):
     """The model if it was updated and has not answered yet, else None. An update never keeps a model from loading."""
     try:
         path = update.before_launch(files)
-    except (update.Problem, OSError, ValueError, LookupError) as error:
+    except Exception as error:  # whatever is wrong with what the updater remembers
         print(f"{COMMAND}: the update of this model does not go on: {error}", file=sys.stderr, flush=True)
         path = None
     child.on_ready[:] = [lambda: update.try_out(path, port(args) or 8080, api_key(args))] if path else []
@@ -275,11 +275,18 @@ def start(args, files, folder):
         """An updated model that cannot be loaded gives way to its old version. Too little memory is not its fault."""
         if not trial or child.NO_MEMORY in failure:
             return False
-        update.failed(trial, failure)
+        try:
+            update.failed(trial, failure)
+        except Exception as error:  # the old version is not back, so another start would fail as well
+            print(f"{COMMAND}: the old version of this model cannot be put back: {error}", file=sys.stderr, flush=True)
+            return False
         turn.give_back()
         return True
 
-    args, files, found = with_table(args, files, folder)
+    try:
+        args, files, found = with_table(args, files, folder)
+    except (OSError, ValueError) as error:
+        found = f"the search for the model's lookup table failed: {error}"
     if found:
         print(f"{COMMAND}: {found}", file=sys.stderr, flush=True)
     nemo = chat and nemochonk.is_it(files)

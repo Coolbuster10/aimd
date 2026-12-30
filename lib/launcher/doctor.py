@@ -24,7 +24,7 @@ def chosen():
 
 
 def settings():
-    config.read()
+    config.read(strict=True)
     for folder in config.read().get("model_folders", []):
         if not os.path.isdir(os.path.expanduser(folder)):
             raise Problem(f"the model folder {folder} is missing. Connect or mount its drive, or correct {config.PATH}")

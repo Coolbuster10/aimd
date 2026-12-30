@@ -59,6 +59,15 @@ def locked(file):
     return True
 
 
+def open_lock():
+    """The lock file, or None if there cannot be one. Models that are loaded are then found among the processes alone."""
+    try:
+        return os.open(lock(), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as error:
+        print(f"{COMMAND}: no lock file, so two models that start at the same moment would not see each other: {error}", file=sys.stderr, flush=True)
+        return None
+
+
 def lock():
     path = os.path.join(os.path.dirname(notify.place("model")), "model.lock")
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
@@ -67,19 +76,21 @@ def lock():
 
 def take():
     """Returns when no other model is loaded and its memory is free. Busy if one stays."""
-    file = os.open(lock(), os.O_RDWR | os.O_CREAT, 0o600)
-    end, mine, told = time.monotonic() + PATIENCE, False, False
+    file = open_lock()
+    end, mine, told = time.monotonic() + PATIENCE, file is None, False
     while not (mine := mine or locked(file)) or others():
         if not told:
             told = True
             print(f"{COMMAND}: waiting until {who()} has released its memory", file=sys.stderr, flush=True)
         if time.monotonic() > end:
             model = who()
-            os.close(file)
+            if file is not None:
+                os.close(file)
             raise Busy(f"{model} is still loaded. Unload it, then load this model again")
         time.sleep(0.1)
-    os.set_inheritable(file, True)  # Unsloth's own server takes the place of the router
-    held.append(file)
+    if file is not None:
+        os.set_inheritable(file, True)  # Unsloth's own server takes the place of the router
+        held.append(file)
     # The kernel frees graphics memory shortly after the program has ended.
     used = gpu.used()
     while used > LITTLE and time.monotonic() < end:

@@ -29,6 +29,7 @@ ONLY_THERE = {table.NAME: "Q4_0", "blk.1.ple_conv1d.weight": "F16"}  # types tha
 DRAFTER_TYPES = {"F32", "BF16", "Q8_0"}
 GPUS = gpu.TESTED
 
+MEMORY = "/proc/meminfo"
 MIB = 1 << 20
 CHAT_CACHE = 1024  # MiB of RAM for chats that are not the current one
 # Measured on the 880M with drafter, image part and a full chat cache, 32K to 142K tokens. The size of the files covers the
@@ -199,8 +200,10 @@ def check_gpu():
 
 
 def available():
-    with open("/proc/meminfo", encoding="ascii") as file:
-        return next(int(line.split()[1]) << 10 for line in file if line.startswith("MemAvailable:"))
+    """Bytes that programs can still get. The graphics driver keeps some of what a closed program had, often 1 GiB. It gives that to
+    the next one that needs it, but Linux does not count it as available. GPUReclaim is missing on Linux older than 6.19."""
+    with open(MEMORY, encoding="ascii") as file:
+        return sum(int(line.split()[1]) << 10 for line in file if line.startswith(("MemAvailable:", "GPUReclaim:")))
 
 
 def weights(files):

@@ -288,6 +288,54 @@ class Launch(unittest.TestCase):
         with open(self.shown) as file:
             return file.read()
 
+    def test_what_a_model_can_do_without_never_stops_it(self):
+        """The runtime folder with lock and status, notifications, and what the updater remembers: missing, broken or read-only."""
+        runtime, state = os.path.join(self.home, "run", COMMAND), os.path.join(self.home, ".local/state", COMMAND)
+        for folder in (runtime, state):
+            os.makedirs(folder)
+
+        def write(path, text):
+            with open(path, "w") as file:
+                file.write(text)
+
+        def damaged():
+            for name, text in (("shown", '{"problems": 5, "id": "x"}'), ("running", "[1")):
+                write(os.path.join(runtime, f"{name}.json"), text)
+
+        def no_folder():
+            shutil.rmtree(runtime)
+            write(runtime, "")  # a file is in its place
+
+        breaks = (
+            (damaged, ""),
+            (lambda: write(os.path.join(self.home, "tools/notify-send"), "#!/bin/sh\nexit 1\n"), "notify.show failed"),
+            (lambda: os.remove(os.path.join(self.home, "tools/notify-send")), "notify.show failed"),
+            (no_folder, "no lock file"),
+            (lambda: write(os.path.join(state, "updates.json"), '[1, 2]'), "the update of this model does not go on"),
+            (lambda: write(os.path.join(state, "updates.json"), '{"updates": {"/x": 1}}'), "the update of this model does not go on"),
+            (lambda: os.chmod(state, 0o500), "the update of this model does not go on"),
+            (lambda: self.settings(citron="~/citron", notify="all", of_a_later_version=1), "ignored"),
+        )
+        self.addCleanup(os.chmod, state, 0o700)
+        self.settings(citron="~/citron", notify="all")
+        for number, (break_it, logged) in enumerate(breaks):
+            break_it()
+            process = self.start(XDG_RUNTIME_DIR=os.path.dirname(runtime))
+            self.wait_until_ready()
+            process.terminate()
+            started, err, status = self.finish(process)
+            self.assertEqual((["citron" in engine for engine in started], status), ([True], 0), (number, err))
+            self.assertIn(logged, err, number)
+            self.assertNotIn("Traceback", err, number)
+
+    def test_all_memory_that_can_be_had_is_counted(self):
+        path = os.path.join(self.home, "meminfo")
+        for text, expected in (("MemFree: 1 kB\nMemAvailable: 100 kB\nGPUActive: 7 kB\nGPUReclaim: 20 kB\n", 120), ("MemAvailable: 100 kB\n", 100)):
+            with open(path, "w") as file:
+                file.write(text)
+            with mock.patch.object(citron, "MEMORY", path):
+                self.assertEqual(citron.available(), expected << 10)
+
     def test_too_little_memory_is_never_silent(self):
         """The owner's case: Unsloth's Auto asked for 142336 tokens and nothing on the screen said llama.cpp had taken over."""
         (core,), err, _ = self.finish(self.start([*self.args, "-c", "142336"], free=6 << 30))

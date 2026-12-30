@@ -1,6 +1,7 @@
 """The owner's settings, in ~/.config/<command>/config.json. Nothing in it is ever committed."""
 import json
 import os
+import sys
 
 from .name import COMMAND
 
@@ -12,8 +13,12 @@ SETTINGS = {"model_folders": list, "citron": str, "drafter": str, "core": str, "
 WANTED = {list: "a list of folders", str: "a text", bool: "true or false"}
 
 
-def read():
-    """The settings that are there. ValueError if the file makes no sense."""
+told = set()
+
+
+def read(strict=False):
+    """The settings that are there. ValueError if the file makes no sense. Only a name that is not known, perhaps from another version,
+    is left out with a line in the log, unless `strict`: it must not switch the engines off."""
     path = os.path.expanduser(PATH)
     try:
         with open(path, encoding="utf-8") as file:
@@ -24,9 +29,15 @@ def read():
         raise ValueError(f"{path}: {error}") from None
     if not isinstance(config, dict):
         raise ValueError(f"{path}: expected an object")
+    for name in [name for name in config if name not in SETTINGS]:
+        problem = f"{path}: unknown setting {name!r}, expected {', '.join(SETTINGS)}"
+        if strict:
+            raise ValueError(problem)
+        del config[name]
+        if name not in told:
+            told.add(name)
+            print(f"{COMMAND}: ignored: {problem}", file=sys.stderr, flush=True)
     for name, value in config.items():
-        if name not in SETTINGS:
-            raise ValueError(f"{path}: unknown setting {name!r}, expected {', '.join(SETTINGS)}")
         if not isinstance(value, SETTINGS[name]) or (name == "model_folders" and not all(isinstance(f, str) for f in value)):
             raise ValueError(f"{path}: {name!r} must be {WANTED[SETTINGS[name]]}")
     return config
@@ -48,6 +59,6 @@ def write(**changes):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     aside = f"{path}.{os.getpid()}"
     with open(aside, "w", encoding="utf-8") as file:
-        json.dump({name: value for name, value in {**read(), **changes}.items() if value is not None}, file, indent=2, ensure_ascii=False)
+        json.dump({name: value for name, value in {**read(strict=True), **changes}.items() if value is not None}, file, indent=2, ensure_ascii=False)
         file.write("\n")
     os.replace(aside, path)

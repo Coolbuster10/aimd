@@ -120,9 +120,10 @@ the size: Unsloth would go on showing the old one and send prompts that no longe
 So no option means no drafter. Otherwise the drafter in the settings file is used, then the one Unsloth names.
 
 **Settings that belong to one request** are seen only after the model has loaded, so the router cannot send them elsewhere.
-Citron answers with an error that names the setting, and Unsloth shows it (**checked**): `response_format`, `json_schema`,
-`grammar`, `logit_bias`, `frequency_penalty` other than 0, `top_k` outside 1 to 64, `tool_choice` `required`, and any
-field it does not know. `logprobs` is refused by Unsloth itself.
+Both engines take every value that llama.cpp takes. One that is not possible becomes the nearest that is (`top_k` 0 or above
+64 becomes 64 in Citron), and a field that is not supported is ignored, each with one line in the log. Only fields that
+promise the form of the answer get an error: `response_format`, `json_schema`, `grammar` and a forced `tool_choice`. The list
+of what Unsloth sends is `test/unsloth_requests.json` in both engines.
 
 **One slot.** Citron answers one request at a time and reports one slot. Others wait in line, and a waiting request whose
 client has gone is dropped without running. A chat title waits for the reply in progress and keeps the main chat cached.

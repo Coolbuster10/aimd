@@ -15,6 +15,7 @@ def started(pid):
     return None if fields[0] == "Z" else int(fields[19])
 
 
+@notify.optional
 def note(**what):
     notify.remember("running", {"pid": os.getpid(), "started": started(os.getpid()), **what})
 

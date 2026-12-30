@@ -122,9 +122,8 @@ def run(command, port, env, when_ready, least=0, alongside=None, warn=0, relieve
         short_of_memory()
         time.sleep(0 if ready else every)
     if ready:
-        when_ready()
-        for do in on_ready:
-            do()
+        for do in (when_ready, *on_ready):
+            notify.optional(do)()
     while least and engine.poll() is None:
         short_of_memory()
         time.sleep(every)
