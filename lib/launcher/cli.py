@@ -281,6 +281,8 @@ def show(path):
     try:
         architecture = str(gguf.Header(path, tensors=False).metadata.get("general.architecture", "unknown"))
         gib, missing = size(path)
+        if missing and citron.is_it([path]) and (found := table.find(path)):  # a launch finds it there too
+            gib, missing = gib + os.path.getsize(found) / 2**30, 0
     except (OSError, gguf.BadModel) as error:
         print(f"  cannot read  {os.path.basename(path)}: {error}")
         return

@@ -1,4 +1,6 @@
 """Which launches go to Citron, and what happens when it fails. The engines are stand-ins; the launches are Unsloth's."""
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -18,7 +20,7 @@ from launcher.name import COMMAND, NAME
 SETTINGS = f".config/{COMMAND}/config.json"
 
 import stand_in
-from launcher import citron, config, memory, table
+from launcher import citron, cli, config, memory, table
 
 with open(os.path.join(ROOT, "test", "launches-qwen4.json"), encoding="utf-8") as file:
     LAUNCHES = json.load(file)
@@ -583,6 +585,11 @@ class Launch(unittest.TestCase):
         (engine,), err, _ = self.finish(process)
         return engine["citron"], err
 
+    def listed(self):
+        with mock.patch.dict(os.environ, {"HOME": self.home}), contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            cli.models()
+        return out.getvalue()
+
     def test_the_first_shard_alone_finds_its_table(self):
         """ISTA keeps the table in ngram/, and Unsloth may download only the first shard."""
         os.remove(self.model.replace("00001-", "00002-"))
@@ -593,6 +600,7 @@ class Launch(unittest.TestCase):
         self.assertEqual((started, status), ([], 1))
         self.shown_once("did not start: its lookup table is missing")
         self.settings(citron="~/citron", model_folders=["~/models", "~/more"])
+        self.assertIn("q-00001-of-00002.gguf  (files missing)", self.listed())
         for wrong in ({"shape": [128, 1000]}, {"kind": "IQ3_S"}, {"size": 1 << 30}):  # another table, a type that is not read, half a download
             stand_in.lookup_table(os.path.join(self.home, "more/other.gguf"), **wrong)
             self.assertEqual(self.finish(self.start(args))[0], [], wrong)
@@ -608,6 +616,7 @@ class Launch(unittest.TestCase):
             self.assertEqual([os.readlink(os.path.join(folder, f"q-0000{n}-of-00002.gguf")) for n in (1, 2)], [model, os.path.join(self.home, at)])
             self.assertIn(f"its lookup table is {os.path.join(self.home, at)}", err)
             self.assertIn("ngram" if "ngram" in at else "other.gguf", self.explain(model)["Lookup table"])
+            self.assertNotIn("files missing", self.listed())
         self.assertEqual(os.readlink(os.path.join(folder, "mmproj-BF16.gguf")), picture)  # Unsloth looks for it next to the model
         self.assertEqual(sorted(os.listdir(snapshot)), ["mmproj-BF16.gguf", "ngram", "q-00001-of-00002.gguf"])  # nothing is written beside the model
         (core,), _, _ = self.finish(self.start(args, do="unfit"))
