@@ -127,6 +127,11 @@ class Model(unittest.TestCase):
         self.assertIn("is None", self.why(dimensions={}))
         self.assertIn("Q4_0", self.why(kind=2))
 
+    def test_types_that_matter_only_where_the_engine_reads_them(self):
+        for tensor, kind, taken in (("blk.40.attn_q.weight", 2, True), ("blk.39.attn_q.weight", 2, False), ("blk.4.attn_q.weight", 2, False),
+                                    (citron.TABLE, 2, True), (citron.TABLE, 1, False), ("blk.1.ple_conv1d.weight", 1, True), ("blk.1.ple_key.weight", 1, False)):
+            self.assertEqual(self.why(tensor=tensor, kind=kind) is None, taken, (tensor, kind))
+
 
 class Memory(unittest.TestCase):
     """Real file sizes and the most memory Citron took, in MiB (23 and 24 December, Radeon 880M)."""
@@ -138,8 +143,7 @@ class Memory(unittest.TestCase):
         self.addCleanup(shutil.rmtree, folder)
         self.files = [os.path.join(folder, str(size)) for size in self.FILES]
         for path, size in zip(self.files, self.FILES):
-            with open(path, "w"):
-                os.truncate(path, size << 20)  # sparse, takes no space
+            write_model(path, size=size << 20)
         self.addCleanup(setattr, citron, "available", citron.available)
 
     def fits(self, free, context):
@@ -154,6 +158,16 @@ class Memory(unittest.TestCase):
         for context, most in self.MEASURED.items():
             self.assertFalse(self.fits(most + 4095, context), context)
             self.assertTrue(self.fits(most + 4096 + 2048, context), context)
+
+    def test_the_table_inside_a_single_file_stays_on_disk(self):
+        with_table = self.files[0] + "-table"
+        write_model(with_table, tensor=citron.TABLE, size=40 << 30)
+        for free, context in ((24560, 142336), (17000, 32000)):
+            citron.available = lambda: free << 20
+            before = self.fits(free, context)
+            self.files.append(with_table)
+            self.assertEqual(self.fits(free, context), before)
+            self.files.pop()
 
     def test_the_owners_auto_size_fits(self):
         self.assertTrue(self.fits(24560, 142336))  # what was free when it went to llama.cpp

@@ -32,14 +32,22 @@ class Nemochonk(unittest.TestCase):
         with open(os.path.join(self.core, "llama-server"), "w") as file:
             file.write(PATCHED.replace('"patched"', '"args"'))
 
-    def model(self, name, architecture="nemochonk", size=nemochonk.SIZE):
+    def model(self, name, architecture="nemochonk", size=nemochonk.SIZE, kind=0, table=30, **changes):
         path = os.path.join(self.home, name)
         tensors = ["token_embd.weight", *(f"blk.{layer}.ffn_{part}_exps.weight" for layer in LAYERS for part in ("up", "down")), "rest"]
+        others = nemochonk.TENSORS - len(tensors)  # small ones, all at the place of the last
         with open(path, "wb") as file:
-            file.write(b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 1))
+            values = {**nemochonk.DIMENSIONS, **changes}
+            file.write(b"GGUF" + struct.pack("<IQQ", 3, len(tensors) + others, 1 + len(values)))
             file.write(text("general.architecture") + struct.pack("<I", 8) + text(architecture))
+            for key, value in values.items():
+                form, packed = {str: (8, text), bool: (7, lambda v: struct.pack("<?", v)), int: (4, lambda v: struct.pack("<I", v)),
+                                float: (6, lambda v: struct.pack("<f", v))}[type(value)]
+                file.write(text(f"{architecture}.{key}") + struct.pack("<I", form) + packed(value))
             for number, tensor in enumerate(tensors):
-                file.write(text(tensor) + struct.pack("<IQIQ", 1, 4, 0, number * 400 * MIB))
+                file.write(text(tensor) + struct.pack("<IQIQ", 1, 4, kind if number else table, number * 400 * MIB))
+            for number in range(others):
+                file.write(text(f"other.{number}") + struct.pack("<IQIQ", 1, 4, 0, (len(tensors) - 1) * 400 * MIB))
         os.truncate(path, size)
         return path
 
@@ -51,7 +59,13 @@ class Nemochonk(unittest.TestCase):
     def test_only_this_file(self):
         self.assertTrue(nemochonk.is_it([self.path]))
         self.assertFalse(nemochonk.is_it([self.model("other.gguf", "nemotron")]))
-        self.assertFalse(nemochonk.is_it([self.model("larger.gguf", size=nemochonk.SIZE + 1)]))
+        self.assertFalse(nemochonk.is_it([self.model("larger.gguf", size=nemochonk.LARGEST + 1)]))
+        self.assertFalse(nemochonk.is_it([self.model("deeper.gguf", block_count=41)]))
+        self.assertFalse(nemochonk.is_it([self.model("kind.gguf", kind=12)]))
+        self.assertFalse(nemochonk.is_it([self.model("table.gguf", table=8)]))
+        self.assertTrue(nemochonk.is_it([self.model("updated.gguf", size=nemochonk.SIZE - 5 * MIB, kind=18)]))
+        with mock.patch.object(nemochonk, "TENSORS", 1047):
+            self.assertFalse(nemochonk.is_it([self.path]))
         self.assertFalse(nemochonk.is_it(["/missing.gguf"]))
         self.assertFalse(nemochonk.is_it([]))
 
@@ -148,6 +162,14 @@ class Nemochonk(unittest.TestCase):
                         (self.asked(limit=25, **there), "GiB of graphics memory is missing"), (self.asked(photos=["x"], **there), "photos"),
                         (self.asked(drafter="x", **there), "drafter"), (self.asked("--new-option", **there), "--new-option")):
             self.assertIn(why, no)
+
+    def test_an_updated_file_needs_as_much_more_as_it_is_larger(self):
+        there = {"nemochonk_engine": self.engine()}
+        needed = (nemochonk.ENGINE_SIZE + nemochonk.ENGINE_ITSELF + nemochonk.ENGINE_SPARE + 65536 * nemochonk.ENGINE_PER_TOKEN) / 2**30
+        self.assertIn("65536", self.asked(available=needed, **there)[0])
+        self.path = self.model("updated.gguf", size=nemochonk.SIZE + 64 * MIB)
+        self.assertIn("49152", self.asked(available=needed, **there)[0])
+        self.assertIn("65536", self.asked(available=needed + 0.0625, **there)[0])
 
     def test_the_engine_gets_the_largest_context_that_fits(self):
         there = {"nemochonk_engine": self.engine()}

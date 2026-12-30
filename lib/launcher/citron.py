@@ -19,7 +19,9 @@ DIMENSIONS = {
     "ple.ngram_size": 3, "ple.heads_per_ngram": 8, "ple.conv_kernel": 4, "ple.eos_token_id": 248044,
     "ple.image_token_id": 248056, "embedding_length_per_layer_input": 128,
 }
+TABLE = "per_layer_token_embd.weight"  # the n-gram table. The engine reads single rows of it from the file, also if there is only one file
 TYPES = set("F32 BF16 Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0 IQ1_S IQ1_M IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS".split())
+ONLY_THERE = {TABLE: "Q4_0", "blk.1.ple_conv1d.weight": "F16"}  # types that the engine reads in this tensor and in no other
 DRAFTER_TYPES = {"F32", "BF16", "Q8_0"}
 GPUS = gpu.TESTED
 
@@ -129,18 +131,18 @@ def check_model(path):
     architecture = header.metadata.get("general.architecture")
     if architecture != ARCHITECTURE:
         raise No(f"it is made for Qwen4, not {architecture}")
-    prefix = ARCHITECTURE + "."
-    found = {k[len(prefix):]: v for k, v in header.metadata.items() if k.startswith(prefix) and k != prefix + "context_length"}
-    for name in sorted(DIMENSIONS.keys() | found.keys()):
-        want, have = DIMENSIONS.get(name), found.get(name)
-        same = isinstance(have, (int, float)) and want is not None and abs(have - want) <= abs(want) * 1e-6
-        if not same:
-            raise No(f"this is another Qwen4 size: {name} is {have}, not {want}")
-    types = set(header.types)
+    other = gguf.difference(header.metadata, ARCHITECTURE, DIMENSIONS)
+    if other:
+        raise No(f"this is another Qwen4 size: {other}")
+    kinds = dict(header.kinds)
     for shard in gguf.shards(path)[1:]:
-        types |= set(gguf.Header(shard).types)
-    if types - TYPES:
-        raise No(f"it cannot read tensors of type {', '.join(sorted(types - TYPES))}")
+        kinds.update(gguf.Header(shard).kinds)
+    # The last layers only predict further tokens. The engine never loads them.
+    used = DIMENSIONS["block_count"] - DIMENSIONS["nextn_predict_layers"]
+    unused = tuple(f"blk.{layer}." for layer in range(used, DIMENSIONS["block_count"]))
+    wrong = {kind for name, kind in kinds.items() if kind not in TYPES and ONLY_THERE.get(name) != kind and not name.startswith(unused)}
+    if wrong:
+        raise No(f"it cannot read tensors of type {', '.join(sorted(wrong))}")
 
 
 def check_gpu():
@@ -154,7 +156,7 @@ def available():
 
 
 def check_memory(files, context, chosen):
-    fixed = sum(os.path.getsize(f) for f in files) + CHAT_CACHE * MIB
+    fixed = sum(os.path.getsize(f) - gguf.Header(f).tensor_size(TABLE) for f in files) + CHAT_CACHE * MIB
     room = available() - SPARE - fixed
     if room < PER_TOKEN * context:
         largest = room // PER_TOKEN // 1024 * 1024

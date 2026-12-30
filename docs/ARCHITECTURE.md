@@ -117,7 +117,7 @@ client has gone is dropped without running. A chat title waits for the reply in 
 ## The model that is larger than the memory
 
 NemoChonk Nano 95B in IQ2_XXS takes 26 GiB on the GPU's side and 1.5 GiB for its embedding table, on a laptop with 30.5 GiB for everything.
-`lib/launcher/nemochonk.py` applies to exactly that file (architecture and size). Measured in `bench/nemochonk-2026-12-25.md`.
+`lib/launcher/nemochonk.py` applies to that model in that size: every number in the header, the number of tensors and their types must match. Measured in `bench/nemochonk-2026-12-25.md`.
 
 1. **Expert layers on the CPU.** `--n-cpu-moe` with `mmap`: as few layers as leave 2 GiB available, usually 1 to 3. That option
    counts blocks, and not every block has experts, so the rule reads the header to translate one into the other.

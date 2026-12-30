@@ -35,12 +35,25 @@ def shards(path):
     return [f"{path[:match.start()]}-{n:05}-of-{total:05}.gguf" for n in range(1, total + 1)]
 
 
+def difference(metadata, architecture, wanted):
+    """The first setting that is not as wanted, as text, or None. Every number must be there, and no other."""
+    prefix = architecture + "."
+    found = {k[len(prefix):]: v for k, v in metadata.items() if k.startswith(prefix) and k != prefix + "context_length"}
+    for name in sorted(wanted.keys() | found.keys()):
+        want, have = wanted.get(name), found.get(name)
+        same = have == want if isinstance(want, str) else isinstance(have, (int, float)) and want is not None and abs(have - want) <= abs(want) * 1e-6
+        if not same:
+            return f"{name} is {have}, not {want}"
+    return None
+
+
 class Header:
-    """metadata: every value except arrays, which are skipped. types: {tensor type name: count}."""
+    """metadata: every value except arrays, which are skipped. types: {tensor type name: count}. kinds: {tensor: its type}."""
 
     def __init__(self, path, tensors=True):
         self.metadata = {}
         self.types = {}
+        self.kinds = {}
         self._offsets = {}
         try:
             with open(path, "rb") as file:
@@ -95,6 +108,7 @@ class Header:
         name = TENSOR_TYPES.get(kind, "?")
         name = f"type {kind}" if name == "?" else name
         self.types[name] = self.types.get(name, 0) + 1
+        self.kinds[tensor] = name
         self._offsets[tensor] = self._number("<Q")
 
     def _value(self, kind):

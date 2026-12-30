@@ -22,7 +22,20 @@ PART = 256 << 20
 AHEAD = 1 << 30
 SLOW = 5000  # pages a second, one at a time. A good start has under 500.
 NOT_THERE = bytes(range(128))  # the highest bit of a page's entry says whether it is in memory
-SIZE = 28141301344  # exactly this file. The larger ones need other settings.
+SIZE = 28141301344  # of the file that everything was measured with
+LARGEST = SIZE + (1 << 30)  # The larger versions of this model need other settings.
+# What the engine is made for. Every number must match.
+DIMENSIONS = {
+    "block_count": 40, "embedding_length": 3072, "attention.head_count": 16, "rope.freq_base": 10000.0,
+    "attention.layer_norm_rms_epsilon": 1e-5, "attention.layer_norm_epsilon": 1e-6, "attention.key_length": 256,
+    "attention.value_length": 256, "attention.indexer.head_count": 4, "attention.indexer.key_length": 128,
+    "attention.indexer.top_k": 2048, "expert_count": 512, "expert_used_count": 10, "expert_shared_count": 1,
+    "expert_weights_scale": 3.16, "expert_weights_norm": True, "expert_gating_func": 2, "moe_latent_size": 768,
+    "ssm.conv_kernel": 4, "ssm.group_count": 24, "ssm.state_size": 128, "ssm.time_step_rank": 24, "ssm.inner_size": 1536,
+    "router_bias_space": "score", "hyper_connection.count": 3, "vocab_size": 262144,
+}
+TENSORS = 1048
+TYPES = set("F32 BF16 Q8_0 IQ1_S IQ1_M IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS".split())
 SPARE = 2 << 30  # should stay available. With less, more layers go to the CPU's side, which Linux can drop.
 DRAFTED = 1  # tokens at a time
 OLD_PROMPTS = 1024  # MiB. The server would keep up to 8 GiB of them.
@@ -64,8 +77,11 @@ def drafter_beside(files):
 
 def is_it(files):
     try:
-        return (len(files) == 1 and os.path.getsize(files[0]) == SIZE
-                and gguf.Header(files[0], tensors=False).metadata.get("general.architecture") == ARCHITECTURE)
+        if len(files) != 1 or os.path.getsize(files[0]) > LARGEST:
+            return False
+        header = gguf.Header(files[0])
+        return (header.metadata.get("general.architecture") == ARCHITECTURE and not gguf.difference(header.metadata, ARCHITECTURE, DIMENSIONS)
+                and header.tensor_count == TENSORS and header.kinds.get(EMBEDDING) == "BF16" and header.types.keys() <= TYPES)
     except (OSError, gguf.BadModel):
         return False
 
@@ -97,7 +113,7 @@ def layers_on_cpu(path, context, extra, room):
     """(expert layers on the CPU, value for --n-cpu-moe): the fewest that fit in this much GPU memory."""
     header = gguf.Header(path)
     experts = expert_layers(header)
-    need = SIZE - header.tensor_size(EMBEDDING) + WORKING + PER_TOKEN * context + extra
+    need = os.path.getsize(path) - header.tensor_size(EMBEDDING) + WORKING + PER_TOKEN * context + extra
     if need <= room:
         return 0, 0
     for count, (layer, size) in enumerate(experts, 1):
@@ -222,10 +238,11 @@ def engine_command(args, size, photos, drafter, ngram=True):
         raise No(str(error)) from None
     asked = size
     memory, room = citron.available() - ENGINE_ITSELF - ENGINE_SPARE, gpu_limit() - gpu.used() - MARGIN
-    most = (min(memory, room) - ENGINE_SIZE) // ENGINE_PER_TOKEN
+    itself = ENGINE_SIZE + os.path.getsize(given["--model"]) - SIZE  # another version of the file can be a little larger or smaller
+    most = (min(memory, room) - itself) // ENGINE_PER_TOKEN
     size = next((n for n in (asked, *ENGINE_CONTEXTS) if n <= min(asked, most)), None)
     if size is None:
-        missing = ENGINE_SIZE + ENGINE_PER_TOKEN * min(asked, ENGINE_CONTEXTS[-1]) - min(memory, room)
+        missing = itself + ENGINE_PER_TOKEN * min(asked, ENGINE_CONTEXTS[-1]) - min(memory, room)
         advice = "Close some apps, then load the model again"
         if gpu_limit() < needs.LIMIT["nemochonk"] * needs.GIB:
             advice = f"Linux lets the graphics chip use only {gpu_limit() / 2**30:.1f} GiB. This shows how to change that: {COMMAND} doctor"

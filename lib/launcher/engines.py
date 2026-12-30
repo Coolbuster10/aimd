@@ -16,7 +16,7 @@ GITHUB = "https://github.com/Coolbuster10/"
 SETTINGS = {"qwen4": "citron", "nemochonk": "nemochonk_engine", "muse": "core"}
 
 # (folder, repository, commit), then the Ruby gems. Change a commit only together with a test of that engine.
-CITRON = [("", GITHUB + "citron", "33114a9545462635b693c246c87e8715936fb424")]
+CITRON = [("", GITHUB + "citron", "b538772919cdb63357871397a3121dd95645ad36")]
 CITRON_GEMS = ["rake:13.4.2", "webrick:1.9.2"]
 NEMOCHONK = [("engine", GITHUB + "citri-museglimmer15-rx7900xtx", "25655700ae0201dacc6b9a20b2b0ba3e9bb1554b"),
              ("core", GITHUB + "citri", "bb90285a8510e63be6792b101642b0b815fe0080")]

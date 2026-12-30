@@ -12,7 +12,7 @@ Unsloth starts AIMD in place of its own `llama-server`. AIMD looks at the model,
 
 | Model | Engine |
 |---|---|
-| Qwen4-35B-A3B | A Radeon 880M version of [Citron](https://github.com/kazuho/citron) by Kazuho Oku |
+| Qwen4-35B-A3B and its fine-tunes | A Radeon 880M version of [Citron](https://github.com/kazuho/citron) by Kazuho Oku |
 | NemoChonk Nano 95B, IQ2_XXS | An engine made for it, built on Kazuho Oku's [Citri](https://github.com/kazuho/citri) |
 | Models without experts, such as Muse Glimmer 30B | [llama.cpp](https://github.com/ggml-org/llama.cpp) with five patches |
 | Everything else, and whenever Citron or the patched llama.cpp cannot run | The llama.cpp that Unsloth installed |
@@ -164,7 +164,7 @@ To update, run `git pull` and `./install` again. To switch AIMD off for a while,
 
 - **One laptop, one tester.** On any other graphics chip, the engines for Qwen4 and NemoChonk are used only if you choose them, and may fail or write wrong text.
 - **One model at a time.** A second one waits up to 30 seconds for the first to unload.
-- **NemoChonk needs about 26.5 GiB of free memory,** so close your browser first. With less it does not load, and a message says how much is missing. Only the IQ2_XXS file works.
+- **NemoChonk needs about 26.5 GiB of free memory,** so close your browser first. With less it does not load, and a message says how much is missing. Only the IQ2_XXS version works.
 - **Qwen4 answers one request at a time** and does not support every option, such as `response_format`. It sees pictures only with the model's `mmproj` file in the same folder.
 - **A drafter does not always help.** It is best for code.
 - **Patched llama.cpp:** [a bug on the similar Radeon 890M](https://github.com/ggml-org/llama.cpp/issues/27007) gave wrong text with Gemma 4. That model is untested here.
